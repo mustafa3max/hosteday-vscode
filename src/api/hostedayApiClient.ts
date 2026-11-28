@@ -1,0 +1,467 @@
+import { SessionManager } from '../auth/sessionManager';
+import {
+  IdeDynamicRoute,
+  IdeEnvironment,
+  IdeEnvironmentConfig,
+  IdeTableSchema,
+  IdeUser,
+} from '../types/hosteday';
+
+export class HostedayApiError extends Error {
+  public readonly statusCode: number;
+  public readonly details?: unknown;
+  public readonly retryAfterSeconds?: number;
+
+  constructor(
+    message: string,
+    statusCode: number,
+    details?: unknown,
+    retryAfterSeconds?: number
+  ) {
+    super(message);
+    this.name = 'HostedayApiError';
+    this.statusCode = statusCode;
+    this.details = details;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+interface RequestOptions {
+  readonly method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  readonly tokenOverride?: string;
+  readonly body?: Record<string, unknown>;
+}
+
+/**
+ * Unified HTTP client for the Hosteday Control Plane IDE API (`dash.hosteday.com`).
+ * Uses Node.js 18+ built-in `fetch` with zero external HTTP dependencies.
+ */
+export class HostedayApiClient {
+  private static readonly USER_AGENT = 'hosteday_vscode/1.0.0';
+
+  constructor(private readonly sessionManager: SessionManager) {}
+
+  /**
+   * `GET /api/ide/me` — Verify the current session and return developer profile.
+   */
+  public async getMe(tokenOverride?: string): Promise<IdeUser> {
+    const payload = await this.request<unknown>('/api/ide/me', {
+      method: 'GET',
+      tokenOverride,
+    });
+    const unwrapped = this.unwrapObject<IdeUser>(payload, ['user', 'data']);
+    if (!unwrapped || typeof unwrapped !== 'object') {
+      throw new HostedayApiError('Invalid response from /api/ide/me.', 500, payload);
+    }
+    return unwrapped;
+  }
+
+  /**
+   * `DELETE /api/ide/tokens/current` — Revoke the active IDE token on sign-out.
+   */
+  public async revokeCurrentToken(): Promise<void> {
+    await this.request<unknown>('/api/ide/tokens/current', {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * `GET /api/ide/environments` — List environments accessible to the developer
+   * (both owned and team memberships with roles and feature flags).
+   */
+  public async listEnvironments(): Promise<IdeEnvironment[]> {
+    const payload = await this.request<unknown>('/api/ide/environments', {
+      method: 'GET',
+    });
+    return this.unwrapArray<IdeEnvironment>(payload, ['environments', 'data']);
+  }
+
+  /**
+   * `GET /api/ide/environments/{environment_id}/config?include_firebase_files=1`
+   * Fetches the full project manifest (`HostedayOptionKeys` + optional Firebase files).
+   */
+  public async getEnvironmentConfig(
+    environmentId: string,
+    includeFirebaseFiles = true
+  ): Promise<IdeEnvironmentConfig> {
+    const encodedId = encodeURIComponent(environmentId);
+    const query = includeFirebaseFiles ? '?include_firebase_files=1' : '';
+    const payload = await this.request<unknown>(
+      `/api/ide/environments/${encodedId}/config${query}`,
+      { method: 'GET' }
+    );
+    const config = this.unwrapObject<IdeEnvironmentConfig>(payload, ['config', 'data']);
+    if (!config || typeof config !== 'object') {
+      throw new HostedayApiError(
+        `Invalid environment configuration payload for "${environmentId}".`,
+        500,
+        payload
+      );
+    }
+
+    // Preserve sibling `response.firebase_files ?? response.data?.firebase_files`
+    const extractedFirebaseFiles = this.extractFirebaseFiles(payload, config);
+    if (extractedFirebaseFiles) {
+      return {
+        ...config,
+        firebase_files: extractedFirebaseFiles,
+      };
+    }
+
+    return config;
+  }
+
+  private extractFirebaseFiles(
+    payload: unknown,
+    config: IdeEnvironmentConfig
+  ): IdeEnvironmentConfig['firebase_files'] {
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const root = payload as Record<string, unknown>;
+      if (
+        root.firebase_files &&
+        typeof root.firebase_files === 'object' &&
+        !Array.isArray(root.firebase_files)
+      ) {
+        return root.firebase_files as IdeEnvironmentConfig['firebase_files'];
+      }
+      if (root.data && typeof root.data === 'object' && !Array.isArray(root.data)) {
+        const dataObj = root.data as Record<string, unknown>;
+        if (
+          dataObj.firebase_files &&
+          typeof dataObj.firebase_files === 'object' &&
+          !Array.isArray(dataObj.firebase_files)
+        ) {
+          return dataObj.firebase_files as IdeEnvironmentConfig['firebase_files'];
+        }
+      }
+    }
+    return config.firebase_files ?? null;
+  }
+
+  /**
+   * `GET /api/ide/environments/{environment_id}/schema`
+   * Fetches database tables, columns, SQL types, and per-table dynamic routes.
+   * Reads `response.data?.tables` with backward compatibility for root-level arrays/objects.
+   */
+  public async getEnvironmentSchema(environmentId: string): Promise<IdeTableSchema[]> {
+    const encodedId = encodeURIComponent(environmentId);
+    const payload = await this.request<unknown>(
+      `/api/ide/environments/${encodedId}/schema`,
+      { method: 'GET' }
+    );
+
+    const rawTables = this.extractSchemaTablesArray(payload);
+    return rawTables
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => this.normalizeTableSchema(item))
+      .filter((table) => table.name.length > 0);
+  }
+
+  private extractSchemaTablesArray(payload: unknown): unknown[] {
+    if (Array.isArray(payload)) {
+      return payload;
+    }
+    if (!payload || typeof payload !== 'object') {
+      return [];
+    }
+    const root = payload as Record<string, unknown>;
+    // Primary contract: response.data?.tables
+    if (root.data && typeof root.data === 'object' && !Array.isArray(root.data)) {
+      const dataObj = root.data as Record<string, unknown>;
+      if (Array.isArray(dataObj.tables)) {
+        return dataObj.tables;
+      }
+      if (Array.isArray(dataObj.schema)) {
+        return dataObj.schema;
+      }
+    }
+    // Backward compatibility: root.tables, root.schema, or root.data as array
+    if (Array.isArray(root.tables)) {
+      return root.tables;
+    }
+    if (Array.isArray(root.schema)) {
+      return root.schema;
+    }
+    if (Array.isArray(root.data)) {
+      return root.data;
+    }
+    return [];
+  }
+
+  private normalizeTableSchema(raw: Record<string, unknown>): IdeTableSchema {
+    const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+    const columns = Array.isArray(raw.columns)
+      ? (raw.columns as IdeTableSchema['columns'])
+      : [];
+    const routes = Array.isArray(raw.routes)
+      ? (raw.routes as IdeDynamicRoute[]).map((route) => ({
+          ...route,
+          table: route.table || route.table_name || name,
+        }))
+      : [];
+
+    return {
+      name,
+      columns,
+      routes,
+      row_count: typeof raw.row_count === 'number' ? raw.row_count : undefined,
+      resource_path:
+        typeof raw.resource_path === 'string' ? raw.resource_path : undefined,
+    };
+  }
+
+  /**
+   * `GET /api/ide/environments/{environment_id}/routes`
+   * Fetches dynamic tenant routes (`tenant_routes`) configured for the environment.
+   */
+  public async getEnvironmentRoutes(environmentId: string): Promise<IdeDynamicRoute[]> {
+    const encodedId = encodeURIComponent(environmentId);
+    const payload = await this.request<unknown>(
+      `/api/ide/environments/${encodedId}/routes`,
+      { method: 'GET' }
+    );
+    return this.unwrapArray<IdeDynamicRoute>(payload, ['routes', 'tenant_routes', 'data']);
+  }
+
+  private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    const token = options.tokenOverride ?? (await this.sessionManager.getToken());
+    if (!token) {
+      throw new HostedayApiError(
+        'You are not signed in to Hosteday Cloud. Run "Hosteday: Sign In" first.',
+        401
+      );
+    }
+
+    const baseUrl = this.sessionManager.getDashboardUrl();
+    const targetUrl = this.resolveLockedControlPlaneUrl(baseUrl, path);
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+      'User-Agent': HostedayApiClient.USER_AGENT,
+    };
+
+    const init: RequestInit = {
+      method: options.method ?? 'GET',
+      headers,
+    };
+
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(options.body);
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(targetUrl.toString(), init);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new HostedayApiError(
+        `Network error while contacting ${baseUrl}: ${detail}`,
+        0,
+        err
+      );
+    }
+
+    const rawText = await response.text();
+    const parsed = this.tryParseJson(rawText);
+
+    if (!response.ok) {
+      throw this.buildHttpError(response, parsed, rawText);
+    }
+
+    if (response.status === 204 || rawText.trim().length === 0) {
+      return {} as T;
+    }
+
+    return (parsed ?? rawText) as T;
+  }
+
+  /**
+   * Enforces Origin Lock and Path Traversal Guard so Authorization tokens are
+   * never transmitted to any host outside `https://dash.hosteday.com` or `*.hosteday.com`.
+   */
+  private resolveLockedControlPlaneUrl(baseUrl: string, path: string): URL {
+    let base: URL;
+    try {
+      base = new URL(baseUrl);
+    } catch {
+      throw new HostedayApiError(
+        `Invalid hosteday.dashboardUrl "${baseUrl}". Expected https://dash.hosteday.com.`,
+        400
+      );
+    }
+
+    const host = base.hostname.toLowerCase();
+    const isAllowedHost =
+      host === 'dash.hosteday.com' ||
+      host === 'hosteday.com' ||
+      host.endsWith('.hosteday.com');
+
+    if (base.protocol !== 'https:' || !isAllowedHost) {
+      throw new HostedayApiError(
+        `Origin Lock blocked request to "${base.origin}". Tokens may only be sent to https://dash.hosteday.com or *.hosteday.com.`,
+        403
+      );
+    }
+
+    if (path.includes('..')) {
+      throw new HostedayApiError('Path Traversal Guard: ".." segments are not allowed.', 400);
+    }
+
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+    const resolved = new URL(normalizedPath, base.origin);
+    if (resolved.origin !== base.origin) {
+      throw new HostedayApiError(
+        'Origin Lock violation: resolved request URL does not match Control Plane origin.',
+        403
+      );
+    }
+    return resolved;
+  }
+
+  private buildHttpError(
+    response: Response,
+    parsed: unknown,
+    rawText: string
+  ): HostedayApiError {
+    const status = response.status;
+    const serverMessage = this.extractErrorMessage(parsed) || rawText.trim();
+
+    if (status === 401) {
+      return new HostedayApiError(
+        serverMessage ||
+          'Your Hosteday session is invalid or has expired (401). Please sign in again.',
+        401,
+        parsed
+      );
+    }
+
+    if (status === 403) {
+      return new HostedayApiError(
+        serverMessage ||
+          'You do not have permission to access this Hosteday resource (403).',
+        403,
+        parsed
+      );
+    }
+
+    if (status === 422) {
+      return new HostedayApiError(
+        serverMessage || 'Hosteday rejected the request due to validation errors (422).',
+        422,
+        parsed
+      );
+    }
+
+    if (status === 429) {
+      const retryHeader = response.headers.get('retry-after');
+      const retryAfterSeconds = retryHeader ? Number.parseInt(retryHeader, 10) : undefined;
+      const retryNote =
+        retryAfterSeconds && Number.isFinite(retryAfterSeconds)
+          ? ` Retry after ${retryAfterSeconds}s.`
+          : '';
+      return new HostedayApiError(
+        (serverMessage || 'Rate limit exceeded (429).') + retryNote,
+        429,
+        parsed,
+        Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined
+      );
+    }
+
+    return new HostedayApiError(
+      serverMessage || `Hosteday API request failed with HTTP ${status}.`,
+      status,
+      parsed
+    );
+  }
+
+  private extractErrorMessage(parsed: unknown): string | null {
+    if (!parsed || typeof parsed !== 'object') {
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.message === 'string' && record.message.trim().length > 0) {
+      // Append first validation error if present (Laravel 422 shape)
+      if (record.errors && typeof record.errors === 'object') {
+        const errorMap = record.errors as Record<string, unknown>;
+        const firstKey = Object.keys(errorMap)[0];
+        if (firstKey) {
+          const val = errorMap[firstKey];
+          if (Array.isArray(val) && typeof val[0] === 'string') {
+            return `${record.message.trim()} (${val[0]})`;
+          }
+        }
+      }
+      return record.message.trim();
+    }
+    if (typeof record.error === 'string' && record.error.trim().length > 0) {
+      return record.error.trim();
+    }
+    return null;
+  }
+
+  private tryParseJson(text: string): unknown {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return null;
+    }
+    try {
+      return JSON.parse(trimmed) as unknown;
+    } catch {
+      return null;
+    }
+  }
+
+  private unwrapObject<T>(payload: unknown, keys: readonly string[]): T {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return payload as T;
+    }
+    const record = payload as Record<string, unknown>;
+    for (const key of keys) {
+      const candidate = record[key];
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        // Handle nested `{ data: { user: ... } }` or `{ data: { ... } }`
+        if (key === 'data') {
+          const inner = candidate as Record<string, unknown>;
+          for (const innerKey of keys) {
+            if (
+              innerKey !== 'data' &&
+              inner[innerKey] &&
+              typeof inner[innerKey] === 'object' &&
+              !Array.isArray(inner[innerKey])
+            ) {
+              return inner[innerKey] as T;
+            }
+          }
+        }
+        return candidate as T;
+      }
+    }
+    return payload as T;
+  }
+
+  private unwrapArray<T>(payload: unknown, keys: readonly string[]): T[] {
+    if (Array.isArray(payload)) {
+      return payload as T[];
+    }
+    if (!payload || typeof payload !== 'object') {
+      return [];
+    }
+    const record = payload as Record<string, unknown>;
+    for (const key of keys) {
+      const candidate = record[key];
+      if (Array.isArray(candidate)) {
+        return candidate as T[];
+      }
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        const nested = candidate as Record<string, unknown>;
+        for (const innerKey of keys) {
+          if (Array.isArray(nested[innerKey])) {
+            return nested[innerKey] as T[];
+          }
+        }
+      }
+    }
+    return [];
+  }
+}

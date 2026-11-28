@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to **Hosteday for VS Code** (`hosteday-vscode`) are documented in this file.
+
+## [1.0.0] - 2026-11-28
+
+### Production Release
+- **Secure Control Plane Authentication:** Browser OAuth via `dash.hosteday.com/ide/connect` with CSRF `state` verification and automatic URI scheme detection (`vscode`, `vscode-insiders`, `cursor`, `windsurf`), plus manual Access Token sign-in for SSH/Codespaces. All tokens are stored exclusively in VS Code `SecretStorage` with strict **Origin Lock** enforcement (`https://dash.hosteday.com` & `*.hosteday.com`).
+- **Environments, Schema & Dynamic Routes Explorer:** Browse owned and team environments, roles, tables, SQL column types, and per-table dynamic routes (`GET/POST/PUT/PATCH/DELETE`).
+- **Create Full Starter Project from Official GitHub Examples:** Clone official Flutter (`mustafa3max/hosteday-flutter`), Kotlin (`mustafa3max/hosteday-kotlin`), and Python/Web (`mustafa3max/hosteday-python`) starter projects into an empty workspace with live registry version resolution (`pub.dev`, `JitPack`/`Maven Central`, `PyPI`), strict empty-workspace protection, and automatic config/Firebase injection.
+- **Explicit Project SDK Lock & Config/Firebase Sync:** Dedicated `Download Config (hosteday_config.json)` (with automatic `assets/` folder creation) and `Setup Firebase Files (Android / iOS / Web)` (including official `firebase-messaging-sw.js` with injected `firebaseConfig`).
+- **Unified `Hosteday` Submenus & Strict Menu Scope Separation:** Clean `Hosteday >` submenus in Explorer and Editor context menus with strict scope isolation (`sidebar_toolbar`, `explorer_files`, `editor_entrypoint`, `editor_code_file`).
+- **In-Editor REST API Playground (Webview):** Extension-Host HTTP execution with Origin Lock, schema-aware JSON payload auto-fill (smart `user_id` ownership handling), Laravel bracket-syntax filter builder, quick tenant login (`POST /api/auth/login`), syntax-highlighted JSON viewer, and `Copy as SDK Code`.
+- **Smart IntelliSense & Hover Docs:** Live table/route autocompletion, `filters`/`body` column completion, and Markdown schema/routes hover cards across Dart, Kotlin, Python, TypeScript, and JavaScript.
+- **Contextual Code Actions & Schema Drift Detector (`Ctrl+Alt+H` / `Cmd+Alt+H`):** Zero-friction language detection, SDK initialization, full table module scaffolding, and live schema drift reporting.
+- **Realtime WebSocket Channel Monitor:** Live Laravel Reverb / Pusher v7 event streaming into `Output > Hosteday Realtime` with 120s heartbeats.
