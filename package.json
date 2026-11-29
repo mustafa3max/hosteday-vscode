@@ -1,8 +1,8 @@
 {
   "name": "hosteday-vscode",
   "displayName": "Hosteday",
-  "description": "Official VS Code extension for Hosteday Cloud — inspect environments, schemas & dynamic routes, auto-configure Flutter/Kotlin/Python/Web workspaces, test live APIs, get schema IntelliSense, and scaffold full starter projects.",
-  "version": "1.0.0",
+  "description": "Official VS Code extension for Hosteday Cloud \u2014 inspect environments, schemas & dynamic routes, auto-configure Flutter/Kotlin/Python/Web workspaces, test live APIs, get schema IntelliSense, and scaffold full starter projects.",
+  "version": "1.1.0",
   "publisher": "hosteday",
   "icon": "resources/hosteday-logo.png",
   "license": "MIT",
@@ -167,6 +167,12 @@
         "category": "Hosteday",
         "title": "Open Dashboard",
         "icon": "$(globe)"
+      },
+      {
+        "command": "hosteday.subscriptions",
+        "title": "%subscriptions%",
+        "category": "Hosteday",
+        "icon": "$(credit-card)"
       }
     ],
     "submenus": [
@@ -289,6 +295,11 @@
           "command": "hosteday.signOut",
           "when": "view == hostedayProjectsView && hosteday.isSignedIn",
           "group": "3_auth@1"
+        },
+        {
+          "command": "hosteday.subscriptions",
+          "when": "view == hostedayProjectsView",
+          "group": "navigation@0"
         }
       ],
       "view/item/context": [

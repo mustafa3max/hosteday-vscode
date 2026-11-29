@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { strings } from '../subscriptions/i18n';
 import { HostedayApiClient } from '../api/hostedayApiClient';
 import { SessionManager } from '../auth/sessionManager';
 import {
@@ -9,6 +10,7 @@ import {
 } from '../types/hosteday';
 
 export type HostedayTreeItem =
+  | SubscriptionsTreeItem
   | SdkTargetTreeItem
   | CreateStarterTreeItem
   | EnvironmentTreeItem
@@ -18,6 +20,15 @@ export type HostedayTreeItem =
   | ColumnTreeItem
   | RouteTreeItem
   | InfoTreeItem;
+
+export class SubscriptionsTreeItem extends vscode.TreeItem {
+  public readonly kind = 'subscriptions' as const;
+  constructor() {
+    super(strings.subscriptions, vscode.TreeItemCollapsibleState.None);
+    this.iconPath = new vscode.ThemeIcon('credit-card');
+    this.command = { command: 'hosteday.subscriptions', title: strings.subscriptions };
+  }
+}
 
 export class CreateStarterTreeItem extends vscode.TreeItem {
   public readonly kind = 'createStarter' as const;
@@ -273,7 +284,7 @@ export class WorkspaceTreeProvider
       .get<string>('projectType', '')
       .trim()
       .toLowerCase();
-    const headerItems: HostedayTreeItem[] = [new SdkTargetTreeItem(selectedType)];
+    const headerItems: HostedayTreeItem[] = [new SubscriptionsTreeItem(), new SdkTargetTreeItem(selectedType)];
     const hasSelectedProjectType =
       selectedType === 'flutter' ||
       selectedType === 'kotlin' ||

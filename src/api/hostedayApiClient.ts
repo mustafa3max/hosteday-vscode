@@ -223,6 +223,23 @@ export class HostedayApiClient {
     return this.unwrapArray<IdeDynamicRoute>(payload, ['routes', 'tenant_routes', 'data']);
   }
 
+  public async listSubscriptionPlans(): Promise<SubscriptionPlan[]> {
+    const result = await this.request<{ data: SubscriptionPlan[] }>('/api/v1/subscriptions/plans');
+    if (!Array.isArray(result.data)) { throw new HostedayApiError('Invalid plans response', 500); }
+    return result.data.filter(plan => plan.available === true && typeof plan.id === 'string' && typeof plan.name === 'string' && typeof plan.yearly_price === 'string' && Number.isFinite(Number(plan.yearly_price)) && typeof plan.currency === 'string' && Array.isArray(plan.features));
+  }
+
+  public async createSubscriptionCheckout(planId: string): Promise<string> {
+    const result = await this.request<{ data: { checkout_url: string } }>(
+      `/api/v1/subscriptions/plans/${encodeURIComponent(planId)}/checkout`, { method: 'POST', body: {} });
+    const value = result.data?.checkout_url;
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.hostname !== 'dash.hosteday.com' || url.username || url.password || (url.port && url.port !== '443')) {
+      throw new HostedayApiError('Invalid checkout URL', 500);
+    }
+    return value;
+  }
+
   private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
     const token = options.tokenOverride ?? (await this.sessionManager.getToken());
     if (!token) {
@@ -232,7 +249,7 @@ export class HostedayApiClient {
       );
     }
 
-    const baseUrl = this.sessionManager.getDashboardUrl();
+    const baseUrl = path.startsWith('/api/v1/subscriptions/') ? 'https://dash.hosteday.com' : this.sessionManager.getDashboardUrl();
     const targetUrl = this.resolveLockedControlPlaneUrl(baseUrl, path);
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
@@ -242,6 +259,7 @@ export class HostedayApiClient {
 
     const init: RequestInit = {
       method: options.method ?? 'GET',
+      redirect: 'error',
       headers,
     };
 
@@ -355,7 +373,7 @@ export class HostedayApiClient {
 
     if (status === 429) {
       const retryHeader = response.headers.get('retry-after');
-      const retryAfterSeconds = retryHeader ? Number.parseInt(retryHeader, 10) : undefined;
+      const retryAfterSeconds = retryHeader ? (/^\d+$/.test(retryHeader) ? Number(retryHeader) : Math.max(0, Math.ceil((Date.parse(retryHeader) - Date.now()) / 1000))) : undefined;
       const retryNote =
         retryAfterSeconds && Number.isFinite(retryAfterSeconds)
           ? ` Retry after ${retryAfterSeconds}s.`
@@ -464,4 +482,9 @@ export class HostedayApiClient {
     }
     return [];
   }
+}
+
+export interface SubscriptionPlan {
+  id: string; name: string; description: string | null; yearly_price: string;
+  currency: string; features: string[]; level: number | null; available: boolean;
 }

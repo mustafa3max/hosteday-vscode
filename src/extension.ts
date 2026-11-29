@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { SubscriptionsPanel } from './subscriptions/subscriptionsPanel';
 import { HostedayApiClient } from './api/hostedayApiClient';
 import { SessionManager } from './auth/sessionManager';
 import { CodeGenerator } from './generators/codeGenerator';
@@ -25,6 +26,8 @@ let activeRealtimeMonitor: RealtimeMonitor | null = null;
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const sessionManager = new SessionManager(context.secrets);
   const apiClient = new HostedayApiClient(sessionManager);
+  const subscriptionsPanel = new SubscriptionsPanel(apiClient);
+  context.subscriptions.push(subscriptionsPanel, vscode.commands.registerCommand('hosteday.subscriptions', () => subscriptionsPanel.show()));
   const configurator = new WorkspaceConfigurator();
   const codeGenerator = new CodeGenerator(configurator);
   const scaffoldGenerator = new ProjectScaffoldGenerator(apiClient, configurator);

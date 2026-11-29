@@ -1,0 +1,18 @@
+{
+  "title": "HosteDay Subscription Plans",
+  "subtitle": "Choose a plan for your application.",
+  "subscriptions": "Subscriptions",
+  "refresh": "Refresh",
+  "retry": "Retry",
+  "subscribe": "Subscribe",
+  "loading": "Loading…",
+  "empty": "No subscription plans are currently available.",
+  "error": "Unable to load subscription plans. Please try again.",
+  "forbidden": "Your account needs verification or permission to access subscriptions.",
+  "unauthorized": "Your session has expired. Please sign in again.",
+  "signIn": "Sign In",
+  "unavailable": "This plan is no longer available. Plans have been refreshed.",
+  "rateLimit": "Too many requests. Please wait before trying again.",
+  "checkoutError": "Unable to open checkout. Please try again.",
+  "year": "year"
+}

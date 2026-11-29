@@ -2,6 +2,12 @@
 
 All notable changes to **Hosteday for VS Code** (`hosteday-vscode`) are documented in this file.
 
+## [1.1.0] - 2026-11-29
+
+- Add subscription plan cards in a dedicated Webview, with annual pricing and secure browser checkout through the existing authenticated API client.
+- Add Arabic and English translations, RTL support, loading and error states, and duplicate checkout request protection.
+- Apply HosteDay light and dark palettes with automatic VS Code theme updates.
+
 ## [1.0.0] - 2026-11-28
 
 ### Production Release
