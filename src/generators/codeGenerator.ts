@@ -7,6 +7,7 @@ import {
   IdeTableSchema,
 } from '../types/hosteday';
 import { WorkspaceConfigurator } from './workspaceConfigurator';
+import { fileChangePreview, PlannedFileChange } from './fileChangePreview';
 
 export interface GeneratedCodeResult {
   readonly projectType: DetectedProjectType;
@@ -27,8 +28,9 @@ export class CodeGenerator {
   public async generateForTable(
     workspaceFolder: vscode.WorkspaceFolder,
     table: IdeTableSchema
-  ): Promise<GeneratedCodeResult> {
+  ): Promise<GeneratedCodeResult | null> {
     const workspaceRoot = workspaceFolder.uri.fsPath;
+    const changes: PlannedFileChange[] = [];
     const projectType = this.configurator.detectProjectType(workspaceRoot);
     const resourcePath = this.normalizeResourcePath(table.resource_path || table.name);
     const singularSnake = this.toSnakeCase(this.singularize(table.name));
@@ -46,10 +48,12 @@ export class CodeGenerator {
           'repositories',
           `${singularSnake}_repository.dart`
         );
-        this.writeFile(modelPath, this.generateDartModel(className, table.columns));
-        this.writeFile(
-          repositoryPath,
-          this.generateDartRepository(className, singularSnake, resourcePath)
+        changes.push(
+          { path: modelPath, content: this.generateDartModel(className, table.columns) },
+          {
+            path: repositoryPath,
+            content: this.generateDartRepository(className, singularSnake, resourcePath),
+          }
         );
         break;
       }
@@ -67,10 +71,12 @@ export class CodeGenerator {
         );
         modelPath = path.join(baseDir, 'models', `${className}.kt`);
         repositoryPath = path.join(baseDir, 'repositories', `${className}Repository.kt`);
-        this.writeFile(modelPath, this.generateKotlinModel(className, table.columns));
-        this.writeFile(
-          repositoryPath,
-          this.generateKotlinRepository(className, resourcePath)
+        changes.push(
+          { path: modelPath, content: this.generateKotlinModel(className, table.columns) },
+          {
+            path: repositoryPath,
+            content: this.generateKotlinRepository(className, resourcePath),
+          }
         );
         break;
       }
@@ -81,12 +87,21 @@ export class CodeGenerator {
           : workspaceRoot;
         modelPath = path.join(baseDir, 'models', `${singularSnake}.py`);
         repositoryPath = path.join(baseDir, 'repositories', `${singularSnake}_repository.py`);
-        this.ensurePythonInit(path.dirname(modelPath));
-        this.ensurePythonInit(path.dirname(repositoryPath));
-        this.writeFile(modelPath, this.generatePythonModel(className, table.columns));
-        this.writeFile(
-          repositoryPath,
-          this.generatePythonRepository(className, singularSnake, resourcePath)
+        for (const directory of new Set([
+          path.dirname(modelPath),
+          path.dirname(repositoryPath),
+        ])) {
+          const initPath = path.join(directory, '__init__.py');
+          if (!fs.existsSync(initPath)) {
+            changes.push({ path: initPath, content: '' });
+          }
+        }
+        changes.push(
+          { path: modelPath, content: this.generatePythonModel(className, table.columns) },
+          {
+            path: repositoryPath,
+            content: this.generatePythonRepository(className, singularSnake, resourcePath),
+          }
         );
         break;
       }
@@ -100,13 +115,20 @@ export class CodeGenerator {
           'repositories',
           `${singularSnake}Repository.ts`
         );
-        this.writeFile(modelPath, this.generateTypeScriptModel(className, table.columns));
-        this.writeFile(
-          repositoryPath,
-          this.generateTypeScriptRepository(className, singularSnake, resourcePath)
+        changes.push(
+          { path: modelPath, content: this.generateTypeScriptModel(className, table.columns) },
+          {
+            path: repositoryPath,
+            content: this.generateTypeScriptRepository(className, singularSnake, resourcePath),
+          }
         );
         break;
       }
+    }
+
+    const applied = await fileChangePreview.previewAndApply(workspaceRoot, changes);
+    if (!applied) {
+      return null;
     }
 
     const relativePaths = [
@@ -763,19 +785,6 @@ export class CodeGenerator {
   private toPascalCase(input: string): string {
     const camel = this.toCamelCase(input);
     return camel.charAt(0).toUpperCase() + camel.slice(1);
-  }
-
-  private ensurePythonInit(dirPath: string): void {
-    fs.mkdirSync(dirPath, { recursive: true });
-    const initFile = path.join(dirPath, '__init__.py');
-    if (!fs.existsSync(initFile)) {
-      fs.writeFileSync(initFile, '', 'utf8');
-    }
-  }
-
-  private writeFile(filePath: string, content: string): void {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, content, 'utf8');
   }
 
   private rel(workspaceRoot: string, absolutePath: string): string {

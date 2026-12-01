@@ -1,1 +1,11 @@
-{"subscriptions": "Subscriptions"}
+{
+  "subscriptions": "Subscriptions",
+  "welcome.signIn": "Sign in to HosteDay to explore your environments, inspect schemas, and use the API and Realtime tools.\n[Sign In with Browser](command:hosteday.signIn)\n[Sign In with Access Token](command:hosteday.signInWithToken)",
+  "welcome.noEnvironment": "Choose an environment to verify its connection and link it to this workspace.\n[Link Workspace to Environment](command:hosteday.linkEnvironment)",
+  "welcome.chooseSdk": "Select your project SDK Target to enable the matching configuration and Firebase tools.\n[Select SDK Target](command:hosteday.selectProjectType)",
+  "view.environments": "Environments & Schema",
+  "config.dashboardUrl": "Base URL of the Hosteday Cloud Control Plane dashboard.",
+  "config.linkedEnvironmentId": "ID of the Hosteday environment linked to the current workspace.",
+  "config.projectType": "Explicitly selected Hosteday project language/type ('flutter', 'kotlin', 'python', or 'web'). Must be chosen before downloading Hosteday config or Firebase files.",
+  "config.defaultProjectType": "Default SDK Target used when no workspace-specific target has been selected."
+}

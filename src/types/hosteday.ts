@@ -90,11 +90,30 @@ export interface IdeColumnSchema {
   readonly auto_increment?: boolean;
   readonly default?: string | number | boolean | null;
   readonly length?: number | null;
+  readonly references?: string | Record<string, unknown> | null;
+  readonly referenced_table?: string | null;
+  readonly foreign_table?: string | null;
+}
+
+export interface IdeTableRelation {
+  readonly name?: string;
+  readonly type?: string;
+  readonly relation_type?: string;
+  readonly cardinality?: string;
+  readonly column?: string;
+  readonly foreign_key?: string;
+  readonly related_table?: string;
+  readonly referenced_table?: string;
+  readonly target_table?: string;
+  readonly table?: string;
+  readonly foreign_column?: string;
+  readonly referenced_column?: string;
 }
 
 export interface IdeTableSchema {
   readonly name: string;
   readonly columns: readonly IdeColumnSchema[];
+  readonly relations?: readonly IdeTableRelation[];
   readonly routes?: readonly IdeDynamicRoute[];
   readonly row_count?: number;
   readonly resource_path?: string;

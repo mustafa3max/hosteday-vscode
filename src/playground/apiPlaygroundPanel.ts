@@ -1,6 +1,8 @@
+import { t as tr } from '../localization/i18n';
 import * as vscode from 'vscode';
-import { HostedayApiClient } from '../api/hostedayApiClient';
+import { HostedayApiClient, HostedayApiError } from '../api/hostedayApiClient';
 import { WorkspaceConfigurator } from '../generators/workspaceConfigurator';
+import { extensionErrorReporter } from '../errors/errorReporter';
 import {
   DetectedProjectType,
   IdeColumnSchema,
@@ -10,6 +12,7 @@ import {
   IdeTableSchema,
 } from '../types/hosteday';
 import { buildPlaygroundHtml } from './playgroundHtml';
+import { ModelGeneratorLaunchOptions } from '../generators/modelGeneratorTypes';
 
 export type PlaygroundHttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
@@ -43,6 +46,11 @@ interface WebviewIncomingMessage {
   readonly password?: string;
   readonly text?: string;
   readonly label?: string;
+  readonly json?: string;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
 }
 
 /**
@@ -56,6 +64,7 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
 
   private readonly panel: vscode.WebviewPanel;
   private readonly disposables: vscode.Disposable[] = [];
+  private readonly activeRequests = new Set<AbortController>();
 
   private environment!: IdeEnvironment;
   private envConfig!: IdeEnvironmentConfig;
@@ -75,6 +84,7 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
     sampleBody?: string;
   } | null = null;
   private webviewReady = false;
+  private disposed = false;
 
   private constructor(
     panel: vscode.WebviewPanel,
@@ -87,7 +97,11 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
     this.panel.webview.onDidReceiveMessage(
       (message: WebviewIncomingMessage) => {
-        void this.handleMessage(message);
+        void this.handleMessage(message).catch(async (error: unknown) => {
+          if (!this.disposed && !isAbortError(error)) {
+            await extensionErrorReporter.report(error, 'use API Playground');
+          }
+        });
       },
       null,
       this.disposables
@@ -104,27 +118,38 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
     target: PlaygroundOpenTarget
   ): Promise<void> {
     const column = vscode.ViewColumn.Beside;
+    let panelInstance = ApiPlaygroundPanel.currentPanel;
+    let createdPanel = false;
 
-    if (ApiPlaygroundPanel.currentPanel) {
-      ApiPlaygroundPanel.currentPanel.panel.reveal(column);
+    if (panelInstance) {
+      panelInstance.panel.reveal(column);
     } else {
       const panel = vscode.window.createWebviewPanel(
         ApiPlaygroundPanel.viewType,
-        `Hosteday Playground — ${target.environment.name}`,
+        tr("Hosteday Playground — {0}", target.environment.name),
         column,
         {
           enableScripts: true,
           retainContextWhenHidden: true,
         }
       );
-      ApiPlaygroundPanel.currentPanel = new ApiPlaygroundPanel(
+      panelInstance = new ApiPlaygroundPanel(
         panel,
         apiClient,
         configurator
       );
+      ApiPlaygroundPanel.currentPanel = panelInstance;
+      createdPanel = true;
     }
 
-    await ApiPlaygroundPanel.currentPanel.loadContext(target);
+    try {
+      await panelInstance.loadContext(target);
+    } catch (error) {
+      if (createdPanel) {
+        panelInstance.dispose();
+      }
+      throw error;
+    }
   }
 
   public static disposeActive(): void {
@@ -137,30 +162,39 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
     const switchingEnvironment =
       this.environment && this.environment.id !== target.environment.id;
 
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const projectType = workspaceRoot
+      ? this.configurator.detectProjectType(workspaceRoot)
+      : 'general';
+    const controller = this.createRequestController();
+    let envConfig: IdeEnvironmentConfig;
+    let tables: IdeTableSchema[];
+    let routes: IdeDynamicRoute[];
+    try {
+      [envConfig, tables, routes] = await Promise.all([
+        this.apiClient.getEnvironmentConfig(target.environment.id, false, controller.signal),
+        this.apiClient.getEnvironmentSchema(target.environment.id, controller.signal),
+        this.apiClient.getEnvironmentRoutes(target.environment.id, controller.signal),
+      ]);
+    } catch (error) {
+      controller.abort();
+      throw error;
+    } finally {
+      this.activeRequests.delete(controller);
+    }
+
     if (switchingEnvironment) {
       this.sessionBearerToken = null;
       this.sessionUserLabel = null;
       this.authenticatedUserId = null;
     }
-
     this.environment = target.environment;
-    this.panel.title = `Hosteday Playground — ${target.environment.name}`;
-
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    this.projectType = workspaceRoot
-      ? this.configurator.detectProjectType(workspaceRoot)
-      : 'general';
-
-    const [envConfig, tables, routes] = await Promise.all([
-      this.apiClient.getEnvironmentConfig(target.environment.id, false),
-      this.apiClient.getEnvironmentSchema(target.environment.id).catch(() => []),
-      this.apiClient.getEnvironmentRoutes(target.environment.id).catch(() => []),
-    ]);
-
     this.envConfig = envConfig;
     this.tables = tables;
     this.routes = this.mergeTableAndEnvRoutes(tables, routes);
+    this.projectType = projectType;
     this.pendingInitialSelection = this.buildInitialSelection(target);
+    this.panel.title = tr("Hosteday Playground — {0}", target.environment.name);
 
     if (this.webviewReady) {
       await this.postInitState();
@@ -283,7 +317,22 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
         if (typeof message.text === 'string' && message.text.length > 0) {
           await vscode.env.clipboard.writeText(message.text);
           vscode.window.showInformationMessage(
-            `Copied ${message.label || 'text'} to clipboard.`
+            tr("Copied {0} to clipboard.", message.label || 'text')
+          );
+        }
+        break;
+      }
+
+      case 'generateModels': {
+        if (typeof message.json === 'string') {
+          const launch: ModelGeneratorLaunchOptions = {
+            environment: this.environment,
+            source: 'api',
+            initialJson: message.json,
+          };
+          await vscode.commands.executeCommand(
+            'hosteday.openModelGenerator',
+            launch
           );
         }
         break;
@@ -298,13 +347,13 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
     try {
       targetUrl = this.buildLockedRequestUrl(req);
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      extensionErrorReporter.log(error, 'validate API Playground request URL');
       await this.panel.webview.postMessage({
         type: 'response',
         response: {
           ok: false,
           status: 0,
-          statusText: 'Invalid URL',
+          statusText: tr("Invalid URL"),
           durationMs: 0,
           sizeBytes: 0,
           finalUrl: req.path,
@@ -312,7 +361,7 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
           headers: {},
           bodyText: '',
           isJson: false,
-          error: msg,
+          error: tr("The request URL is invalid or blocked. Check the selected environment and request path."),
           sdkCode: '',
         },
       });
@@ -353,7 +402,7 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
             response: {
               ok: false,
               status: 0,
-              statusText: 'Invalid JSON',
+              statusText: tr("Invalid JSON"),
               durationMs: 0,
               sizeBytes: 0,
               finalUrl: targetUrl.toString(),
@@ -361,7 +410,7 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
               headers: {},
               bodyText: '',
               isJson: false,
-              error: `Request body is not valid JSON: ${detail}`,
+              error: tr("Request body is not valid JSON: {0}", detail),
               sdkCode: '',
             },
           });
@@ -372,12 +421,14 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
 
     const sdkCode = this.generateSdkSnippet(req, parsedBodyForSdk);
     const startTime = Date.now();
+    const controller = this.createRequestController();
 
     try {
       const response = await fetch(targetUrl.toString(), {
         method,
         headers,
         body: requestBody,
+        signal: controller.signal,
       });
       const durationMs = Date.now() - startTime;
       const rawText = await response.text();
@@ -417,14 +468,17 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
         },
       });
     } catch (error) {
+      if (controller.signal.aborted || isAbortError(error)) {
+        return;
+      }
       const durationMs = Date.now() - startTime;
-      const detail = error instanceof Error ? error.message : String(error);
+      extensionErrorReporter.log(error, 'send API Playground request');
       await this.panel.webview.postMessage({
         type: 'response',
         response: {
           ok: false,
           status: 0,
-          statusText: 'Network Error',
+          statusText: tr("Network Error"),
           durationMs,
           sizeBytes: 0,
           finalUrl: targetUrl.toString(),
@@ -432,10 +486,15 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
           headers: {},
           bodyText: '',
           isJson: false,
-          error: `Network error: ${detail}`,
+          error: extensionErrorReporter.getUserMessage(
+            new HostedayApiError(tr("API request could not connect."), 0, error),
+            'send API request'
+          ),
           sdkCode,
         },
       });
+    } finally {
+      this.activeRequests.delete(controller);
     }
   }
 
@@ -444,11 +503,12 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
       await this.panel.webview.postMessage({
         type: 'loginResult',
         ok: false,
-        message: 'Email and password are required.',
+        message: tr("Email and password are required."),
       });
       return;
     }
 
+    const controller = this.createRequestController();
     try {
       const baseUrl = this.resolveApiBaseUrl();
       const loginUrl = new URL('/api/auth/login', baseUrl);
@@ -466,6 +526,7 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
         method: 'POST',
         headers,
         body: JSON.stringify({ email: email.trim(), password }),
+        signal: controller.signal,
       });
 
       const rawText = await response.text();
@@ -479,7 +540,7 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
       if (!response.ok) {
         const message =
           (typeof parsed.message === 'string' && parsed.message) ||
-          `Login failed with HTTP ${response.status}.`;
+          tr("Login failed with HTTP {0}.", response.status);
         await this.panel.webview.postMessage({
           type: 'loginResult',
           ok: false,
@@ -493,7 +554,7 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
         await this.panel.webview.postMessage({
           type: 'loginResult',
           ok: false,
-          message: 'Login succeeded but no access token was found in the response.',
+          message: tr("Login succeeded but no access token was found in the response."),
         });
         return;
       }
@@ -505,19 +566,33 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
       await this.panel.webview.postMessage({
         type: 'loginResult',
         ok: true,
-        message: `Authenticated as ${this.sessionUserLabel}. Token stored in panel memory.`,
+        message: tr("Authenticated as {0}. Token stored in panel memory.", this.sessionUserLabel),
         userLabel: this.sessionUserLabel,
         hasBearerToken: true,
         authenticatedUserId: this.authenticatedUserId,
       });
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
+      if (controller.signal.aborted || isAbortError(error)) {
+        return;
+      }
+      extensionErrorReporter.log(error, 'quick login in API Playground');
       await this.panel.webview.postMessage({
         type: 'loginResult',
         ok: false,
-        message: `Login request failed: ${detail}`,
+        message: extensionErrorReporter.getUserMessage(
+          new HostedayApiError(tr("Tenant login could not connect."), 0, error),
+          'send API request'
+        ),
       });
+    } finally {
+      this.activeRequests.delete(controller);
     }
+  }
+
+  private createRequestController(): AbortController {
+    const controller = new AbortController();
+    this.activeRequests.add(controller);
+    return controller;
   }
 
   /**
@@ -530,15 +605,15 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
 
     const rawPath = (req.path || '').trim();
     if (!rawPath) {
-      throw new Error('Resource path cannot be empty.');
+      throw new Error(tr("Resource path cannot be empty."));
     }
     if (/^https?:\/\//i.test(rawPath)) {
       throw new Error(
-        'Origin Lock violation: enter a clean relative resource path (e.g. "notes"), not an absolute URL.'
+        tr("Origin Lock violation: enter a clean relative resource path (e.g. \"notes\"), not an absolute URL.")
       );
     }
     if (rawPath.includes('..')) {
-      throw new Error('Path Traversal Guard: ".." segments are not allowed in resource paths.');
+      throw new Error(tr("Path Traversal Guard: \"..\" segments are not allowed in resource paths."));
     }
 
     let cleanPath = this.normalizeResourcePath(rawPath);
@@ -546,7 +621,7 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
 
     if (cleanPath.includes('{id}') || cleanPath.includes(':id')) {
       if (!resourceId) {
-        throw new Error('This route requires a Resource ID ({id}). Enter a value in the Resource ID field.');
+        throw new Error(tr("This route requires a Resource ID ({id}). Enter a value in the Resource ID field."));
       }
       cleanPath = cleanPath
         .replace(/\{id\}/g, encodeURIComponent(resourceId))
@@ -560,7 +635,7 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
 
     const finalUrl = new URL(`/api/${cleanPath}`, expectedOrigin);
     if (finalUrl.origin !== expectedOrigin) {
-      throw new Error('Origin Lock violation: resolved URL does not match environment origin.');
+      throw new Error(tr("Origin Lock violation: resolved URL does not match environment origin."));
     }
 
     if (req.page && req.page.trim().length > 0) {
@@ -779,7 +854,7 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
       (this.envConfig.project_domain ? `https://${this.envConfig.project_domain}` : '');
     const trimmed = raw.trim().replace(/\/+$/, '');
     if (!trimmed) {
-      throw new Error('Environment configuration does not contain a valid api_base_url.');
+      throw new Error(tr("Environment configuration does not contain a valid api_base_url."));
     }
     return trimmed;
   }
@@ -852,7 +927,15 @@ export class ApiPlaygroundPanel implements vscode.Disposable {
   }
 
   public dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     ApiPlaygroundPanel.currentPanel = undefined;
+    for (const controller of this.activeRequests) {
+      controller.abort();
+    }
+    this.activeRequests.clear();
     this.sessionBearerToken = null;
     this.sessionUserLabel = null;
     this.authenticatedUserId = null;

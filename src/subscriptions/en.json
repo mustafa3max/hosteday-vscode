@@ -14,5 +14,9 @@
   "unavailable": "This plan is no longer available. Plans have been refreshed.",
   "rateLimit": "Too many requests. Please wait before trying again.",
   "checkoutError": "Unable to open checkout. Please try again.",
-  "year": "year"
+  "year": "year",
+  "onboardingOpenWorkspace": "Open a workspace folder to link an environment and create starter projects. You can browse environment schemas without a workspace.",
+  "onboardingLinkEnvironment": "Link this workspace to a HosteDay environment (click to choose)",
+  "onboardingChooseSdk": "Next: select an SDK Target (click to choose)",
+  "onboardingFeatures": "Tip: Right-click a table to generate code or try the API."
 }

@@ -1,3 +1,4 @@
+import { t as tr } from '../localization/i18n';
 import * as vscode from 'vscode';
 import { HostedayApiClient } from '../api/hostedayApiClient';
 import { SessionManager } from '../auth/sessionManager';
@@ -6,6 +7,7 @@ import {
   IdeDynamicRoute,
   IdeTableSchema,
 } from '../types/hosteday';
+import { extensionErrorReporter } from '../errors/errorReporter';
 
 interface CachedSchemaState {
   readonly environmentId: string;
@@ -23,6 +25,9 @@ export class SchemaCompletionProvider
 {
   private cache: CachedSchemaState | null = null;
   private inFlightLoad: Promise<CachedSchemaState | null> | null = null;
+  private readonly reportedLoadFailures = new Set<string>();
+  private failedEnvironmentId: string | null = null;
+  private failedLoadAt = 0;
 
   constructor(
     private readonly sessionManager: SessionManager,
@@ -35,7 +40,12 @@ export class SchemaCompletionProvider
   public invalidateCache(): void {
     this.cache = null;
     this.inFlightLoad = null;
-    void this.ensureSchemaLoaded();
+    this.reportedLoadFailures.clear();
+    this.failedEnvironmentId = null;
+    this.failedLoadAt = 0;
+    void this.ensureSchemaLoaded().catch((error: unknown) => {
+      extensionErrorReporter.log(error, 'load schema for IntelliSense');
+    });
   }
 
   public async provideCompletionItems(
@@ -234,7 +244,7 @@ export class SchemaCompletionProvider
           cleanName,
           vscode.CompletionItemKind.Module
         );
-        item.detail = `Hosteday Table (${table.columns.length} cols${methods.length ? ` • ${methods.join('/')}` : ''})`;
+        item.detail = tr("Hosteday Table ({0} cols{1})", table.columns.length, methods.length ? ` • ${methods.join('/')}` : '');
         item.documentation = this.buildTableHoverMarkdown(table, tableRoutes);
         item.sortText = `0_${cleanName}`;
         items.push(item);
@@ -257,10 +267,10 @@ export class SchemaCompletionProvider
         cleanPath,
         vscode.CompletionItemKind.Interface
       );
-      item.detail = `Hosteday Route (${method})`;
+      item.detail = tr("Hosteday Route ({0})", method);
       item.documentation = new vscode.MarkdownString(
-        `**Dynamic Route:** \`${method} /${cleanPath}\`\n\n` +
-          `- Auth required: \`${route.auth_required ? 'yes' : 'no'}\`` +
+        tr("**Dynamic Route:** `{0} /{1}`\n\n", method, cleanPath) +
+          tr("- Auth required: `{0}`", route.auth_required ? tr("yes") : tr("no")) +
           (route.description ? `\n- ${route.description}` : '')
       );
       item.sortText = `1_${cleanPath}`;
@@ -282,7 +292,7 @@ export class SchemaCompletionProvider
         flags.push('PK');
       }
       if (col.nullable) {
-        flags.push('nullable');
+        flags.push(tr("nullable"));
       }
       const flagSuffix = flags.length ? ` (${flags.join(', ')})` : '';
 
@@ -295,12 +305,12 @@ export class SchemaCompletionProvider
         : `${sqlType}${flagSuffix}`;
       item.documentation = new vscode.MarkdownString(
         [
-          `**Column \`${table.name}.${col.name}\`**`,
-          `- Type: \`${sqlType}\``,
-          `- Nullable: \`${col.nullable ? 'Yes' : 'No'}\``,
-          isPk ? '- Key: `Primary Key`' : null,
+          tr("**Column `{0}.{1}`**", table.name, col.name),
+          tr("- Type: `{0}`", sqlType),
+          tr("- Nullable: `{0}`", col.nullable ? tr("Yes") : tr("No")),
+          isPk ? tr("- Key: `Primary Key`") : null,
           col.default !== undefined && col.default !== null
-            ? `- Default: \`${String(col.default)}\``
+            ? tr("- Default: `{0}`", String(col.default))
             : null,
         ]
           .filter(Boolean)
@@ -319,26 +329,26 @@ export class SchemaCompletionProvider
     md.isTrusted = false;
 
     md.appendMarkdown(
-      `### Hosteday Table: \`${table.name}\` (${table.columns.length} columns)\n\n`
+      tr("### Hosteday Table: `{0}` ({1} columns)\n\n", table.name, table.columns.length)
     );
 
     if (table.columns.length > 0) {
-      md.appendMarkdown('| Column | Type | Nullable | Key |\n');
+      md.appendMarkdown(tr('| Column | Type | Nullable | Key |\n'));
       md.appendMarkdown('| :--- | :--- | :---: | :---: |\n');
       for (const col of table.columns) {
         const sqlType = col.data_type || col.type || 'string';
-        const nullable = col.nullable ? 'Yes' : 'No';
+        const nullable = col.nullable ? tr("Yes") : tr("No");
         const key = col.primary || col.is_primary ? 'PK' : '—';
         md.appendMarkdown(`| \`${col.name}\` | \`${sqlType}\` | ${nullable} | ${key} |\n`);
       }
     }
 
     if (routes.length > 0) {
-      md.appendMarkdown('\n**Dynamic Routes:**\n');
+      md.appendMarkdown(tr('\n**Dynamic Routes:**\n'));
       for (const route of routes) {
         const method = (route.method || 'GET').toUpperCase();
         const routePath = this.normalizeResourceName(route.path || route.uri || table.name);
-        const authTag = route.auth_required ? 'Auth required' : 'Public';
+        const authTag = route.auth_required ? tr("Auth required") : tr("Public");
         md.appendMarkdown(`- \`${method} /${routePath}\` — *${authTag}*\n`);
       }
     }
@@ -382,6 +392,13 @@ export class SchemaCompletionProvider
       return this.cache;
     }
 
+    if (
+      this.failedEnvironmentId === linkedId &&
+      Date.now() - this.failedLoadAt < 15_000
+    ) {
+      return null;
+    }
+
     if (this.inFlightLoad) {
       return this.inFlightLoad;
     }
@@ -390,7 +407,10 @@ export class SchemaCompletionProvider
       try {
         const [tables, envRoutes] = await Promise.all([
           this.apiClient.getEnvironmentSchema(linkedId),
-          this.apiClient.getEnvironmentRoutes(linkedId).catch(() => [] as IdeDynamicRoute[]),
+          this.apiClient.getEnvironmentRoutes(linkedId).catch((error: unknown) => {
+            this.logLoadFailure(error, linkedId, 'load dynamic routes for IntelliSense');
+            return [] as IdeDynamicRoute[];
+          }),
         ]);
         const seen = new Set<string>();
         const routes: IdeDynamicRoute[] = [];
@@ -414,8 +434,13 @@ export class SchemaCompletionProvider
           }
         }
         this.cache = { environmentId: linkedId, tables, routes };
+        this.failedEnvironmentId = null;
+        this.failedLoadAt = 0;
         return this.cache;
-      } catch {
+      } catch (error) {
+        this.failedEnvironmentId = linkedId;
+        this.failedLoadAt = Date.now();
+        this.logLoadFailure(error, linkedId, 'load schema for IntelliSense');
         return null;
       } finally {
         this.inFlightLoad = null;
@@ -423,6 +448,15 @@ export class SchemaCompletionProvider
     })();
 
     return this.inFlightLoad;
+  }
+
+  private logLoadFailure(error: unknown, environmentId: string, operation: string): void {
+    const key = `${environmentId}:${operation}`;
+    if (this.reportedLoadFailures.has(key)) {
+      return;
+    }
+    this.reportedLoadFailures.add(key);
+    extensionErrorReporter.log(error, operation);
   }
 
   private getLinkedEnvironmentId(): string {

@@ -1,3 +1,4 @@
+import { t as tr } from '../localization/i18n';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -12,6 +13,7 @@ import {
   SkippedConfigEntry,
   WorkspaceConfigResult,
 } from '../types/hosteday';
+import { fileChangePreview, PlannedFileChange } from './fileChangePreview';
 
 /**
  * Auto-detects the workspace project type (Flutter, Kotlin/Android, Python, or Web/General)
@@ -21,17 +23,24 @@ import {
 export class WorkspaceConfigurator {
   /**
    * Returns the explicitly selected project type (`flutter` | `kotlin` | `python` | `web`),
-   * or `null` if the developer has not yet chosen a language/type in `hosteday.projectType`.
+   * or `null` if neither the workspace target nor the user's default target is selected.
    */
   public getSelectedProjectType(
     workspaceFolder?: vscode.WorkspaceFolder
   ): ConfigTargetPlatform | null {
     const folder = workspaceFolder ?? vscode.workspace.workspaceFolders?.[0];
-    const raw = vscode.workspace
+    const workspaceType = vscode.workspace
       .getConfiguration('hosteday', folder?.uri)
       .get<string>('projectType', '')
       .trim()
       .toLowerCase();
+    const raw =
+      workspaceType ||
+      vscode.workspace
+        .getConfiguration('hosteday')
+        .get<string>('defaultProjectType', '')
+        .trim()
+        .toLowerCase();
 
     if (raw === 'flutter' || raw === 'kotlin' || raw === 'python' || raw === 'web') {
       return raw;
@@ -40,8 +49,8 @@ export class WorkspaceConfigurator {
   }
 
   /**
-   * Resolves the effective project type, honoring the `hosteday.projectType`
-   * workspace setting when explicitly selected, or falling back to auto-detection.
+   * Resolves the effective project type, honoring the explicit workspace target,
+   * then the user's default target, before falling back to auto-detection.
    */
   public resolveProjectType(workspaceFolder: vscode.WorkspaceFolder): DetectedProjectType {
     const selected = this.getSelectedProjectType(workspaceFolder);
@@ -72,18 +81,17 @@ export class WorkspaceConfigurator {
     const workspaceRoot = workspaceFolder.uri.fsPath;
     const placedFiles: string[] = [];
     const skippedFiles: SkippedConfigEntry[] = [];
+    const changes: PlannedFileChange[] = [];
     const canonicalJson = this.buildCanonicalConfigJson(environment, config);
     const formattedJson = `${JSON.stringify(canonicalJson, null, 2)}\n`;
 
     switch (platform) {
       case 'flutter': {
         const assetsDir = path.join(workspaceRoot, 'assets');
-        await fs.promises.mkdir(assetsDir, { recursive: true });
-        await fs.promises.writeFile(
-          path.join(assetsDir, 'hosteday_config.json'),
-          formattedJson,
-          'utf8'
-        );
+        changes.push({
+          path: path.join(assetsDir, 'hosteday_config.json'),
+          content: formattedJson,
+        });
         placedFiles.push('assets/hosteday_config.json');
         break;
       }
@@ -92,17 +100,15 @@ export class WorkspaceConfigurator {
         const mainDir = path.join(workspaceRoot, 'app', 'src', 'main');
         if (this.dirExists(mainDir)) {
           const assetsDir = path.join(mainDir, 'assets');
-          await fs.promises.mkdir(assetsDir, { recursive: true });
-          await fs.promises.writeFile(
-            path.join(assetsDir, 'hosteday_config.json'),
-            formattedJson,
-            'utf8'
-          );
+          changes.push({
+            path: path.join(assetsDir, 'hosteday_config.json'),
+            content: formattedJson,
+          });
           placedFiles.push('app/src/main/assets/hosteday_config.json');
         } else {
           skippedFiles.push({
             path: 'app/src/main/assets/hosteday_config.json',
-            reason: 'directory "app/src/main/" does not exist',
+            reason: tr("directory \"app/src/main/\" does not exist"),
           });
         }
         break;
@@ -116,11 +122,17 @@ export class WorkspaceConfigurator {
           '',
           'hosteday_config.json',
           formattedJson,
+          changes,
           placedFiles,
           skippedFiles
         );
         break;
       }
+    }
+
+    const applied = await fileChangePreview.previewAndApply(workspaceRoot, changes);
+    if (!applied) {
+      return null;
     }
 
     return {
@@ -149,7 +161,7 @@ export class WorkspaceConfigurator {
 
     if (platform === 'python') {
       vscode.window.showWarningMessage(
-        'Firebase client configs apply to Flutter, Kotlin, and Web projects only.'
+        tr("Firebase client configs apply to Flutter, Kotlin, and Web projects only.")
       );
       return {
         platform,
@@ -158,7 +170,7 @@ export class WorkspaceConfigurator {
         skippedFiles: [
           {
             path: 'firebase',
-            reason: 'Disabled — Firebase client configs apply to Flutter/Kotlin/Web',
+            reason: tr("Disabled — Firebase client configs apply to Flutter/Kotlin/Web"),
           },
         ],
       };
@@ -167,6 +179,7 @@ export class WorkspaceConfigurator {
     const workspaceRoot = workspaceFolder.uri.fsPath;
     const placedFiles: string[] = [];
     const skippedFiles: SkippedConfigEntry[] = [];
+    const changes: PlannedFileChange[] = [];
     const firebaseFiles = config.firebase_files ?? null;
 
     const androidJson = this.resolveAndroidGoogleServices(firebaseFiles);
@@ -186,6 +199,7 @@ export class WorkspaceConfigurator {
             'android/app',
             'google-services.json',
             androidJson,
+            changes,
             placedFiles,
             skippedFiles
           );
@@ -195,19 +209,20 @@ export class WorkspaceConfigurator {
             'android',
             'google-services.json',
             androidJson,
+            changes,
             placedFiles,
             skippedFiles
           );
         } else {
           skippedFiles.push({
             path: 'android/app/google-services.json',
-            reason: 'neither "android/app/" nor "android/" exists',
+            reason: tr("neither \"android/app/\" nor \"android/\" exists"),
           });
         }
       } else {
         skippedFiles.push({
           path: 'android/app/google-services.json',
-          reason: 'not configured in environment Firebase settings',
+          reason: tr("not configured in environment Firebase settings"),
         });
       }
 
@@ -218,13 +233,14 @@ export class WorkspaceConfigurator {
           'ios/Runner',
           'GoogleService-Info.plist',
           iosPlist,
+          changes,
           placedFiles,
           skippedFiles
         );
       } else {
         skippedFiles.push({
           path: 'ios/Runner/GoogleService-Info.plist',
-          reason: 'not configured in environment Firebase settings',
+          reason: tr("not configured in environment Firebase settings"),
         });
       }
 
@@ -235,13 +251,14 @@ export class WorkspaceConfigurator {
           'web',
           'firebase-config.json',
           webJson,
+          changes,
           placedFiles,
           skippedFiles
         );
       } else {
         skippedFiles.push({
           path: 'web/firebase-config.json',
-          reason: 'web Firebase config not available in environment',
+          reason: tr("web Firebase config not available in environment"),
         });
       }
 
@@ -251,13 +268,14 @@ export class WorkspaceConfigurator {
           'web',
           'firebase-messaging-sw.js',
           swContent,
+          changes,
           placedFiles,
           skippedFiles
         );
       } else {
         skippedFiles.push({
           path: 'web/firebase-messaging-sw.js',
-          reason: 'Firebase web keys not available to populate firebaseConfig',
+          reason: tr("Firebase web keys not available to populate firebaseConfig"),
         });
       }
     } else if (platform === 'kotlin') {
@@ -268,6 +286,7 @@ export class WorkspaceConfigurator {
             'app',
             'google-services.json',
             androidJson,
+            changes,
             placedFiles,
             skippedFiles
           );
@@ -277,19 +296,20 @@ export class WorkspaceConfigurator {
             'android/app',
             'google-services.json',
             androidJson,
+            changes,
             placedFiles,
             skippedFiles
           );
         } else {
           skippedFiles.push({
             path: 'app/google-services.json',
-            reason: 'neither "app/" nor "android/app/" exists',
+            reason: tr("neither \"app/\" nor \"android/app/\" exists"),
           });
         }
       } else {
         skippedFiles.push({
           path: 'app/google-services.json',
-          reason: 'not configured in environment Firebase settings',
+          reason: tr("not configured in environment Firebase settings"),
         });
       }
     } else if (platform === 'web') {
@@ -302,13 +322,14 @@ export class WorkspaceConfigurator {
           targetRelDir,
           'firebase-config.json',
           webJson,
+          changes,
           placedFiles,
           skippedFiles
         );
       } else {
         skippedFiles.push({
           path: targetRelDir ? `${targetRelDir}/firebase-config.json` : 'firebase-config.json',
-          reason: 'web Firebase config not available in environment',
+          reason: tr("web Firebase config not available in environment"),
         });
       }
 
@@ -318,6 +339,7 @@ export class WorkspaceConfigurator {
           targetRelDir,
           'firebase-messaging-sw.js',
           swContent,
+          changes,
           placedFiles,
           skippedFiles
         );
@@ -326,9 +348,14 @@ export class WorkspaceConfigurator {
           path: targetRelDir
             ? `${targetRelDir}/firebase-messaging-sw.js`
             : 'firebase-messaging-sw.js',
-          reason: 'Firebase web keys not available to populate firebaseConfig',
+          reason: tr("Firebase web keys not available to populate firebaseConfig"),
         });
       }
+    }
+
+    const applied = await fileChangePreview.previewAndApply(workspaceRoot, changes);
+    if (!applied) {
+      return null;
     }
 
     return {
@@ -341,10 +368,10 @@ export class WorkspaceConfigurator {
 
   private async promptSelectProjectTypeFirst(): Promise<void> {
     const action = await vscode.window.showWarningMessage(
-      "Please select your project language/type first using 'Hosteday: Select Project Language / Type'.",
-      'Select Project Language / Type'
+      tr("Please select your project language/type first using 'Hosteday: Select Project Language / Type'."),
+      tr("Select Project Language / Type")
     );
-    if (action === 'Select Project Language / Type') {
+    if (action === tr("Select Project Language / Type")) {
       await vscode.commands.executeCommand('hosteday.selectProjectType');
     }
   }
@@ -592,7 +619,7 @@ export class WorkspaceConfigurator {
       return {
         platform,
         ready: false,
-        missingReasons: ['Workspace folder does not exist'],
+        missingReasons: [tr("Workspace folder does not exist")],
         existingFolders: [],
         missingFolders: [workspaceRoot],
       };
@@ -682,7 +709,7 @@ export class WorkspaceConfigurator {
     environment: IdeEnvironment,
     config: IdeEnvironmentConfig,
     explicitPlatform?: ConfigTargetPlatform
-  ): Promise<PlatformConfigSyncResult> {
+  ): Promise<PlatformConfigSyncResult | null> {
     const workspaceRoot = workspaceFolder.uri.fsPath;
     const platform =
       explicitPlatform ?? this.toConfigPlatform(this.detectProjectType(workspaceRoot));
@@ -695,13 +722,14 @@ export class WorkspaceConfigurator {
         placedFiles: [],
         skippedFiles: prereq.missingReasons.map((reason) => ({
           path: platform,
-          reason: `Missing required prerequisite: ${reason}`,
+          reason: tr("Missing required prerequisite: {0}", reason),
         })),
       };
     }
 
     const placedFiles: string[] = [];
     const skippedFiles: SkippedConfigEntry[] = [];
+    const changes: PlannedFileChange[] = [];
     const canonicalJson = this.buildCanonicalConfigJson(environment, config);
     const formattedJson = `${JSON.stringify(canonicalJson, null, 2)}\n`;
     const firebaseFiles = config.firebase_files ?? null;
@@ -709,12 +737,10 @@ export class WorkspaceConfigurator {
     switch (platform) {
       case 'flutter': {
         const assetsDir = path.join(workspaceRoot, 'assets');
-        await fs.promises.mkdir(assetsDir, { recursive: true });
-        await fs.promises.writeFile(
-          path.join(assetsDir, 'hosteday_config.json'),
-          formattedJson,
-          'utf8'
-        );
+        changes.push({
+          path: path.join(assetsDir, 'hosteday_config.json'),
+          content: formattedJson,
+        });
         placedFiles.push('assets/hosteday_config.json');
 
         const androidJson = this.resolveAndroidGoogleServices(firebaseFiles);
@@ -724,6 +750,7 @@ export class WorkspaceConfigurator {
             'android/app',
             'google-services.json',
             androidJson,
+            changes,
             placedFiles,
             skippedFiles
           );
@@ -739,6 +766,7 @@ export class WorkspaceConfigurator {
             'ios/Runner',
             'GoogleService-Info.plist',
             iosPlist,
+            changes,
             placedFiles,
             skippedFiles
           );
@@ -751,6 +779,7 @@ export class WorkspaceConfigurator {
             'web',
             'firebase-config.json',
             webJson,
+            changes,
             placedFiles,
             skippedFiles
           );
@@ -762,17 +791,15 @@ export class WorkspaceConfigurator {
         const mainDir = path.join(workspaceRoot, 'app', 'src', 'main');
         if (this.dirExists(mainDir)) {
           const assetsDir = path.join(mainDir, 'assets');
-          await fs.promises.mkdir(assetsDir, { recursive: true });
-          await fs.promises.writeFile(
-            path.join(assetsDir, 'hosteday_config.json'),
-            formattedJson,
-            'utf8'
-          );
+          changes.push({
+            path: path.join(assetsDir, 'hosteday_config.json'),
+            content: formattedJson,
+          });
           placedFiles.push('app/src/main/assets/hosteday_config.json');
         } else {
           skippedFiles.push({
             path: 'app/src/main/assets/hosteday_config.json',
-            reason: 'directory "app/src/main/" does not exist',
+            reason: tr("directory \"app/src/main/\" does not exist"),
           });
         }
 
@@ -783,6 +810,7 @@ export class WorkspaceConfigurator {
             'app',
             'google-services.json',
             androidJson,
+            changes,
             placedFiles,
             skippedFiles
           );
@@ -796,27 +824,34 @@ export class WorkspaceConfigurator {
           '',
           'hosteday_config.json',
           formattedJson,
+          changes,
           placedFiles,
           skippedFiles
         );
 
         const envPath = path.join(workspaceRoot, '.env');
         if (this.fileExists(envPath)) {
-          this.upsertPythonEnvFile(envPath, environment, config);
+          changes.push({
+            path: envPath,
+            content: this.getUpdatedPythonEnvFile(envPath, environment, config),
+          });
           placedFiles.push('.env');
         } else {
           const choice = await vscode.window.showInformationMessage(
-            'No .env file found in workspace root. Create .env with HOSTEDAY_* variables?',
-            'Create .env',
-            'Skip .env'
+            tr("No .env file found in workspace root. Create .env with HOSTEDAY_* variables?"),
+            tr("Create .env"),
+            tr("Skip .env")
           );
-          if (choice === 'Create .env') {
-            this.upsertPythonEnvFile(envPath, environment, config);
+          if (choice === tr("Create .env")) {
+            changes.push({
+              path: envPath,
+              content: this.getUpdatedPythonEnvFile(envPath, environment, config),
+            });
             placedFiles.push('.env');
           } else {
             skippedFiles.push({
               path: '.env',
-              reason: 'Skipped (.env does not exist in workspace root)',
+              reason: tr("Skipped (.env does not exist in workspace root)"),
             });
           }
         }
@@ -828,6 +863,7 @@ export class WorkspaceConfigurator {
             '',
             'firebase-config.json',
             webJson,
+            changes,
             placedFiles,
             skippedFiles
           );
@@ -845,6 +881,7 @@ export class WorkspaceConfigurator {
           targetRelDir,
           'hosteday_config.json',
           formattedJson,
+          changes,
           placedFiles,
           skippedFiles
         );
@@ -856,12 +893,18 @@ export class WorkspaceConfigurator {
             targetRelDir,
             'firebase-config.json',
             webJson,
+            changes,
             placedFiles,
             skippedFiles
           );
         }
         break;
       }
+    }
+
+    const applied = await fileChangePreview.previewAndApply(workspaceRoot, changes);
+    if (!applied) {
+      return null;
     }
 
     return {
@@ -882,40 +925,37 @@ export class WorkspaceConfigurator {
     environment: IdeEnvironment,
     config: IdeEnvironmentConfig,
     saveLinkedIdInSettings = true
-  ): Promise<WorkspaceConfigResult> {
+  ): Promise<WorkspaceConfigResult | null> {
     const workspaceRoot = workspaceFolder.uri.fsPath;
     const projectType = this.resolveProjectType(workspaceFolder);
     const platform = this.toConfigPlatform(projectType);
 
     const placedFiles: string[] = [];
     const skippedFiles: SkippedConfigEntry[] = [];
+    const changes: PlannedFileChange[] = [];
     const canonicalJson = this.buildCanonicalConfigJson(environment, config);
     const formattedJson = `${JSON.stringify(canonicalJson, null, 2)}\n`;
 
     if (platform === 'flutter') {
       const assetsDir = path.join(workspaceRoot, 'assets');
-      await fs.promises.mkdir(assetsDir, { recursive: true });
-      await fs.promises.writeFile(
-        path.join(assetsDir, 'hosteday_config.json'),
-        formattedJson,
-        'utf8'
-      );
+      changes.push({
+        path: path.join(assetsDir, 'hosteday_config.json'),
+        content: formattedJson,
+      });
       placedFiles.push('assets/hosteday_config.json');
     } else if (platform === 'kotlin') {
       const mainDir = path.join(workspaceRoot, 'app', 'src', 'main');
       if (this.dirExists(mainDir)) {
         const assetsDir = path.join(mainDir, 'assets');
-        await fs.promises.mkdir(assetsDir, { recursive: true });
-        await fs.promises.writeFile(
-          path.join(assetsDir, 'hosteday_config.json'),
-          formattedJson,
-          'utf8'
-        );
+        changes.push({
+          path: path.join(assetsDir, 'hosteday_config.json'),
+          content: formattedJson,
+        });
         placedFiles.push('app/src/main/assets/hosteday_config.json');
       } else {
         skippedFiles.push({
           path: 'app/src/main/assets/hosteday_config.json',
-          reason: 'directory "app/src/main/" does not exist',
+          reason: tr("directory \"app/src/main/\" does not exist"),
         });
       }
     } else {
@@ -924,9 +964,15 @@ export class WorkspaceConfigurator {
         '',
         'hosteday_config.json',
         formattedJson,
+        changes,
         placedFiles,
         skippedFiles
       );
+    }
+
+    const applied = await fileChangePreview.previewAndApply(workspaceRoot, changes);
+    if (!applied) {
+      return null;
     }
 
     let linkedInSettings = false;
@@ -1040,15 +1086,15 @@ export class WorkspaceConfigurator {
   public formatSyncSummary(result: PlatformConfigSyncResult): string {
     const parts: string[] = [];
     if (result.placedFiles.length > 0) {
-      parts.push(`Placed (${result.placedFiles.length}): ${result.placedFiles.join(', ')}`);
+      parts.push(tr("Placed ({0}): {1}", result.placedFiles.length, result.placedFiles.join(', ')));
     } else {
-      parts.push('No files were written');
+      parts.push(tr("No files were written"));
     }
     if (result.skippedFiles.length > 0) {
       const skippedText = result.skippedFiles
         .map((s) => `${s.path} (${s.reason})`)
         .join('; ');
-      parts.push(`Skipped: ${skippedText}`);
+      parts.push(tr("Skipped: {0}", skippedText));
     }
     return parts.join(' | ');
   }
@@ -1058,6 +1104,7 @@ export class WorkspaceConfigurator {
     relDir: string,
     fileName: string,
     content: string,
+    changes: PlannedFileChange[],
     placedFiles: string[],
     skippedFiles: SkippedConfigEntry[]
   ): void {
@@ -1067,12 +1114,12 @@ export class WorkspaceConfigurator {
     if (!this.dirExists(targetDir)) {
       skippedFiles.push({
         path: displayRel,
-        reason: `directory "${relDir}/" does not exist`,
+        reason: tr("directory \"{0}/\" does not exist", relDir),
       });
       return;
     }
 
-    fs.writeFileSync(path.join(targetDir, fileName), content, 'utf8');
+    changes.push({ path: path.join(targetDir, fileName), content });
     placedFiles.push(displayRel);
   }
 
@@ -1110,11 +1157,11 @@ export class WorkspaceConfigurator {
     return `${JSON.stringify(raw, null, 2)}\n`;
   }
 
-  private upsertPythonEnvFile(
+  private getUpdatedPythonEnvFile(
     envPath: string,
     environment: IdeEnvironment,
     config: IdeEnvironmentConfig
-  ): void {
+  ): string {
     const canonical = this.buildCanonicalConfigJson(environment, config);
     const envEntries: Array<[string, string]> = [
       ['HOSTEDAY_APP_NAME', String(canonical.app_name ?? '')],
@@ -1164,7 +1211,7 @@ export class WorkspaceConfigurator {
     }
 
     const content = `${resultLines.join('\n').replace(/\n+$/, '')}\n`;
-    fs.writeFileSync(envPath, content, 'utf8');
+    return content;
   }
 
   private formatEnvValue(value: string): string {

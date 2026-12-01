@@ -2,6 +2,15 @@
 
 All notable changes to **Hosteday for VS Code** (`hosteday-vscode`) are documented in this file.
 
+## [1.1.1] - 2026-12-01
+
+- Add behavior tests for authentication/session restore, API and schema responses, generators, Realtime reconnects, subscriptions, onboarding, and extension lifecycle.
+- Defer extension activation until a supported view or language is used; avoid API requests during activation.
+- Add first-run guidance, environment connection verification, expired-session cleanup, and Arabic/English actionable diagnostics.
+- Preview generated and synchronized files in VS Code Diff editors, require explicit approval, support optional backups and guarded undo, and never wipe existing workspace contents.
+- Bundle Quicktype as an offline API Model Generator with Structure, Index, and Show modes, worker-based generation for the engine's supported languages, and safe VS Code Diff previews for Playground responses or pasted JSON.
+- Keep language switching available when VS Code has not reloaded updated settings, with a persistent-storage fallback; include the bilingual interface, language toolbar icon, and simplified project/configuration actions.
+
 ## [1.1.0] - 2026-11-29
 
 - Add subscription plan cards in a dedicated Webview, with annual pricing and secure browser checkout through the existing authenticated API client.

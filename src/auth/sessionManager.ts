@@ -1,3 +1,4 @@
+import { t as tr } from '../localization/i18n';
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import { IdeUser, SupportedUriScheme } from '../types/hosteday';
@@ -116,7 +117,7 @@ export class SessionManager implements vscode.Disposable {
     const opened = await vscode.env.openExternal(vscode.Uri.parse(connectUrl.toString()));
     if (!opened) {
       this.pendingState = null;
-      throw new Error('Could not open the Hosteday sign-in page in your default browser.');
+      throw new Error(tr("Could not open the Hosteday sign-in page in your default browser."));
     }
   }
 
@@ -130,7 +131,7 @@ export class SessionManager implements vscode.Disposable {
   ): Promise<IdeUser> {
     const normalizedPath = uri.path.replace(/\/+$/, '');
     if (normalizedPath !== '/auth-callback') {
-      throw new Error(`Unsupported callback path: ${uri.path}`);
+      throw new Error(tr("Unsupported callback path: {0}", uri.path));
     }
 
     const params = new URLSearchParams(uri.query);
@@ -138,7 +139,7 @@ export class SessionManager implements vscode.Disposable {
     const returnedState = params.get('state')?.trim();
 
     if (!returnedState || !this.pendingState) {
-      throw new Error('Authentication state is missing or expired. Please start sign-in again.');
+      throw new Error(tr("Authentication state is missing or expired. Please start sign-in again."));
     }
 
     const isExpired = Date.now() - this.pendingState.createdAt > PENDING_STATE_TTL_MS;
@@ -147,7 +148,7 @@ export class SessionManager implements vscode.Disposable {
     this.pendingState = null;
 
     if (isExpired) {
-      throw new Error('Authentication request expired. Please start sign-in again.');
+      throw new Error(tr("Authentication request expired. Please start sign-in again."));
     }
 
     const expectedBuf = Buffer.from(expectedState, 'utf8');
@@ -157,11 +158,11 @@ export class SessionManager implements vscode.Disposable {
       crypto.timingSafeEqual(expectedBuf, returnedBuf);
 
     if (!statesMatch) {
-      throw new Error('Authentication state mismatch detected (possible CSRF). Sign-in aborted.');
+      throw new Error(tr("Authentication state mismatch detected (possible CSRF). Sign-in aborted."));
     }
 
     if (!token) {
-      throw new Error('Authentication callback did not include an access token.');
+      throw new Error(tr("Authentication callback did not include an access token."));
     }
 
     return this.storeVerifiedToken(token, verifyToken);
@@ -177,7 +178,7 @@ export class SessionManager implements vscode.Disposable {
   ): Promise<IdeUser> {
     const token = rawToken.trim();
     if (!token) {
-      throw new Error('Access token cannot be empty.');
+      throw new Error(tr("Access token cannot be empty."));
     }
 
     const user = await verifyToken(token);

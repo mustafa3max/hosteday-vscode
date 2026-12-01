@@ -1,3 +1,4 @@
+import { t as tr } from './localization/i18n';
 import * as vscode from 'vscode';
 import { SubscriptionsPanel } from './subscriptions/subscriptionsPanel';
 import { HostedayApiClient } from './api/hostedayApiClient';
@@ -6,6 +7,9 @@ import { CodeGenerator } from './generators/codeGenerator';
 import { GithubStarterGenerator } from './generators/githubStarterGenerator';
 import { ProjectScaffoldGenerator } from './generators/projectScaffoldGenerator';
 import { WorkspaceConfigurator } from './generators/workspaceConfigurator';
+import { ApiModelGeneratorPanel } from './generators/apiModelGeneratorPanel';
+import type { ModelGeneratorLaunchOptions } from './generators/modelGeneratorTypes';
+import { fileChangePreview } from './generators/fileChangePreview';
 import {
   ApiPlaygroundPanel,
   PlaygroundOpenTarget,
@@ -20,10 +24,13 @@ import {
 import { RealtimeMonitor } from './realtime/realtimeMonitor';
 import { IdeEnvironment } from './types/hosteday';
 import { ContextualCodeWizard } from './wizard/contextualCodeWizard';
+import { extensionErrorReporter } from './errors/errorReporter';
 
 let activeRealtimeMonitor: RealtimeMonitor | null = null;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  extensionErrorReporter.initialize(context);
+  context.subscriptions.push(fileChangePreview);
   const sessionManager = new SessionManager(context.secrets);
   const apiClient = new HostedayApiClient(sessionManager);
   const subscriptionsPanel = new SubscriptionsPanel(apiClient);
@@ -42,21 +49,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     apiClient
   );
 
-  // Restore saved session state and initialize VS Code context keys on startup
-  const hasStoredToken = await sessionManager.initialize();
+  // Restore local session state without making an API request during activation.
+  await sessionManager.initialize();
   await updateDynamicContextKeys();
-  if (hasStoredToken) {
-    // Validate token and preload linked schema in background without blocking activation
-    schemaCompletionProvider.invalidateCache();
-    void apiClient
-      .getMe()
-      .then((user) => {
-        sessionManager.setCurrentUser(user);
-      })
-      .catch(() => {
-        // Keep token until explicit user action or 401 on refresh
-      });
-  }
 
   // Register IntelliSense CompletionItemProvider & HoverProvider for supported SDK languages
   const supportedLanguages: vscode.DocumentSelector = [
@@ -80,10 +75,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   );
 
   // Register TreeView
-  const treeViewDisposable = vscode.window.registerTreeDataProvider(
+  const treeViewDisposable = vscode.window.createTreeView(
     'hostedayProjectsView',
-    treeProvider
+    { treeDataProvider: treeProvider }
   );
+  treeViewDisposable.title = tr('Environments & Schema');
+  context.subscriptions.push(treeProvider.onDidChangeGuidance((message) => {
+    treeViewDisposable.message = message;
+  }));
 
   // Refresh tree, schema cache, and context keys when session, workspace, or active file changes
   const sessionListener = sessionManager.onDidChangeSession(() => {
@@ -92,11 +91,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     void updateDynamicContextKeys();
   });
 
+  const undoLastGenerationCmd = vscode.commands.registerCommand(
+    'hosteday.undoLastGeneration',
+    async () => {
+      try {
+        await fileChangePreview.undoLast();
+      } catch (error) {
+        await extensionErrorReporter.report(error, 'undo generated files');
+      }
+    }
+  );
+
   const configListener = vscode.workspace.onDidChangeConfiguration((event) => {
     if (
       event.affectsConfiguration('hosteday.linkedEnvironmentId') ||
       event.affectsConfiguration('hosteday.dashboardUrl') ||
-      event.affectsConfiguration('hosteday.projectType')
+      event.affectsConfiguration('hosteday.projectType') ||
+      event.affectsConfiguration('hosteday.defaultProjectType')
     ) {
       treeProvider.refresh();
       schemaCompletionProvider.invalidateCache();
@@ -122,11 +133,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           apiClient.getMe(token)
         );
         vscode.window.showInformationMessage(
-          `Signed in to Hosteday Cloud as ${user.name} (${user.email}).`
+          tr("Signed in to Hosteday Cloud as {0} ({1}).", user.name, user.email)
         );
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        vscode.window.showErrorMessage(`Hosteday Sign-In failed: ${message}`);
+        await extensionErrorReporter.report(error, 'complete sign-in');
       }
     },
   });
@@ -136,11 +146,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     try {
       await sessionManager.beginBrowserSignIn();
       vscode.window.showInformationMessage(
-        'Opened Hosteday Cloud in your browser. Approve the IDE connection to finish signing in.'
+        tr("Opened Hosteday Cloud in your browser. Approve the IDE connection to finish signing in.")
       );
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      vscode.window.showErrorMessage(`Could not start Hosteday sign-in: ${message}`);
+      await extensionErrorReporter.report(error, 'start sign-in');
     }
   });
 
@@ -149,11 +158,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     'hosteday.signInWithToken',
     async () => {
       const rawToken = await vscode.window.showInputBox({
-        title: 'Hosteday: Sign In with Access Token',
-        prompt: 'Paste your Hosteday IDE access token from dash.hosteday.com',
+        title: tr("Hosteday: Sign In with Access Token"),
+        prompt: tr("Paste your Hosteday IDE access token from dash.hosteday.com"),
         password: true,
         ignoreFocusOut: true,
-        validateInput: (val) => (val.trim().length === 0 ? 'Access token is required.' : null),
+        validateInput: (val) => (val.trim().length === 0 ? tr("Access token is required.") : null),
       });
 
       if (!rawToken) {
@@ -164,16 +173,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const user = await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
-            title: 'Verifying Hosteday access token...',
+            title: tr("Verifying Hosteday access token..."),
           },
           () => sessionManager.storeVerifiedToken(rawToken, (token) => apiClient.getMe(token))
         );
         vscode.window.showInformationMessage(
-          `Signed in to Hosteday Cloud as ${user.name} (${user.email}).`
+          tr("Signed in to Hosteday Cloud as {0} ({1}).", user.name, user.email)
         );
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        vscode.window.showErrorMessage(`Hosteday token verification failed: ${message}`);
+        await extensionErrorReporter.report(error, 'verify access token');
       }
     }
   );
@@ -182,14 +190,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const signOutCmd = vscode.commands.registerCommand('hosteday.signOut', async () => {
     try {
       realtimeMonitor.stopListening(false);
-      await apiClient.revokeCurrentToken().catch(() => {
-        // Always clear local session even if remote token was already revoked
-      });
+      try {
+        await apiClient.revokeCurrentToken();
+      } catch (error) {
+        extensionErrorReporter.log(error, 'revoke token during sign out');
+      }
       await sessionManager.clearSession();
-      vscode.window.showInformationMessage('Signed out of Hosteday Cloud.');
+      vscode.window.showInformationMessage(tr("Signed out of Hosteday Cloud."));
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      vscode.window.showErrorMessage(`Error signing out: ${message}`);
+      await extensionErrorReporter.report(error, 'sign out');
     }
   });
 
@@ -203,8 +212,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const openDashboardCmd = vscode.commands.registerCommand(
     'hosteday.openDashboard',
     async () => {
-      const url = sessionManager.getDashboardUrl();
-      await vscode.env.openExternal(vscode.Uri.parse(url));
+      try {
+        const url = sessionManager.getDashboardUrl();
+        if (!(await vscode.env.openExternal(vscode.Uri.parse(url)))) {
+          throw new Error(tr("VS Code could not open the HosteDay dashboard."));
+        }
+      } catch (error) {
+        await extensionErrorReporter.report(error, 'open HosteDay dashboard');
+      }
     }
   );
 
@@ -226,38 +241,54 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const result = await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
-            title: `Configuring workspace for ${environment.name}...`,
+            title: tr("Configuring workspace for {0}...", environment.name),
           },
           async () => {
-            const envConfig = await apiClient.getEnvironmentConfig(environment.id, false);
-            return configurator.linkWorkspaceEnvironment(
+            const [envConfig, tables] = await Promise.all([
+              apiClient.getEnvironmentConfig(environment.id, false),
+              apiClient.getEnvironmentSchema(environment.id),
+            ]);
+            const result = await configurator.linkWorkspaceEnvironment(
               workspaceFolder,
               environment,
               envConfig,
               true
             );
+            if (!result) {
+              return null;
+            }
+            return { result, tableCount: tables.length };
           }
         );
 
+        if (!result) {
+          return;
+        }
         treeProvider.refresh();
         await updateDynamicContextKeys();
 
         const summaryParts: string[] = [];
-        if (result.createdFiles.length > 0) {
-          summaryParts.push(`Placed: ${result.createdFiles.join(', ')}`);
+        if (result.result.createdFiles.length > 0) {
+          summaryParts.push(tr("Placed: {0}", result.result.createdFiles.join(', ')));
         }
-        if (result.skippedFiles.length > 0) {
+        if (result.result.skippedFiles.length > 0) {
           summaryParts.push(
-            `Skipped: ${result.skippedFiles.map((s) => `${s.path} (${s.reason})`).join('; ')}`
+            tr("Skipped: {0}", result.result.skippedFiles.map((s) => `${s.path} (${s.reason})`).join('; '))
           );
         }
         const detail = summaryParts.length > 0 ? ` ${summaryParts.join(' | ')}.` : '';
-        vscode.window.showInformationMessage(
-          `Linked "${environment.name}" (${result.projectType}).${detail} Remember to keep secret config files in .gitignore.`
+        const nextStep = await vscode.window.showInformationMessage(
+          tr("Connection verified for \"{0}\" ({1} tables). Linked as {2}.{3} Remember to keep secret config files in .gitignore.", environment.name, result.tableCount, result.result.projectType, detail),
+          tr("Undo Last Generation"),
+          tr("Select SDK Target")
         );
+        if (nextStep === tr("Undo Last Generation")) {
+          await fileChangePreview.undoLast();
+        } else if (nextStep === tr("Select SDK Target")) {
+          await vscode.commands.executeCommand('hosteday.selectProjectType');
+        }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        vscode.window.showErrorMessage(`Failed to link environment: ${message}`);
+        await extensionErrorReporter.report(error, 'link workspace environment');
       }
     }
   );
@@ -273,7 +304,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
       if (!item || item.kind !== 'table') {
         vscode.window.showWarningMessage(
-          'Right-click a table in the Hosteday Environments & Schema view to generate its Model & Repository.'
+          tr("Right-click a table in the Hosteday Environments & Schema view to generate its Model & Repository.")
         );
         return;
       }
@@ -283,16 +314,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           workspaceFolder,
           item.table
         );
+        if (!generated) {
+          return;
+        }
 
         const doc = await vscode.workspace.openTextDocument(generated.repositoryPath);
         await vscode.window.showTextDocument(doc, { preview: false });
 
-        vscode.window.showInformationMessage(
-          `Generated ${generated.projectType} code for "${item.table.name}": ${generated.relativePaths.join(', ')}`
+        await fileChangePreview.showAppliedMessage(
+          tr("Generated {0} code for \"{1}\": {2}", generated.projectType, item.table.name, generated.relativePaths.join(', '))
         );
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        vscode.window.showErrorMessage(`Code generation failed: ${message}`);
+        await extensionErrorReporter.report(error, 'generate code');
       }
     }
   );
@@ -301,7 +334,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const explorerNewMenuCmd = vscode.commands.registerCommand(
     'hosteday.explorerNewMenu',
     async (uri?: vscode.Uri) => {
-      await scaffoldGenerator.runExplorerNewMenu(uri);
+      try {
+        await scaffoldGenerator.runExplorerNewMenu(uri);
+      } catch (error) {
+        await extensionErrorReporter.report(error, 'scaffold workspace files');
+      }
     }
   );
 
@@ -309,12 +346,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const selectProjectTypeCmd = vscode.commands.registerCommand(
     'hosteday.selectProjectType',
     async () => {
-      const workspaceFolder = await resolveWorkspaceFolder();
-      if (!workspaceFolder) {
+      const workspaceFolder = vscode.workspace.workspaceFolders?.length
+        ? await resolveWorkspaceFolder()
+        : undefined;
+      if (vscode.workspace.workspaceFolders?.length && !workspaceFolder) {
         return;
       }
 
-      const detected = configurator.detectProjectType(workspaceFolder.uri.fsPath);
+      const detected = workspaceFolder
+        ? configurator.detectProjectType(workspaceFolder.uri.fsPath)
+        : 'general';
       const currentSetting = configurator.getSelectedProjectType(workspaceFolder) ?? '';
 
       const options: Array<vscode.QuickPickItem & { value: string }> = [
@@ -322,9 +363,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           label: '$(device-mobile) Flutter (Dart)',
           description:
             currentSetting === 'flutter'
-              ? 'Selected'
+              ? tr("Selected")
               : detected === 'flutter'
-                ? 'Detected in workspace'
+                ? tr("Detected in workspace")
                 : undefined,
           value: 'flutter',
         },
@@ -332,9 +373,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           label: '$(device-mobile) Kotlin (Android)',
           description:
             currentSetting === 'kotlin'
-              ? 'Selected'
+              ? tr("Selected")
               : detected === 'kotlin'
-                ? 'Detected in workspace'
+                ? tr("Detected in workspace")
                 : undefined,
           value: 'kotlin',
         },
@@ -342,41 +383,49 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           label: '$(terminal) Python',
           description:
             currentSetting === 'python'
-              ? 'Selected'
+              ? tr("Selected")
               : detected === 'python'
-                ? 'Detected in workspace'
+                ? tr("Detected in workspace")
                 : undefined,
           value: 'python',
         },
         {
-          label: '$(globe) Web',
+          label: tr("$(globe) Web"),
           description:
             currentSetting === 'web'
-              ? 'Selected'
+              ? tr("Selected")
               : detected === 'general'
-                ? 'Detected in workspace'
+                ? tr("Detected in workspace")
                 : undefined,
           value: 'web',
         },
       ];
 
       const picked = await vscode.window.showQuickPick(options, {
-        title: 'Hosteday: Select Project Language / Type',
-        placeHolder: 'Choose your project language/type to unlock Hosteday Config & Firebase downloads',
+        title: tr("Hosteday: Select Project Language / Type"),
+        placeHolder: tr("Choose your project language/type to unlock Hosteday Config & Firebase downloads"),
       });
       if (!picked) {
         return;
       }
 
-      await vscode.workspace
-        .getConfiguration('hosteday', workspaceFolder.uri)
-        .update('projectType', picked.value, vscode.ConfigurationTarget.Workspace);
+      if (workspaceFolder) {
+        await vscode.workspace
+          .getConfiguration('hosteday', workspaceFolder.uri)
+          .update('projectType', picked.value, vscode.ConfigurationTarget.Workspace);
+      } else {
+        await vscode.workspace
+          .getConfiguration('hosteday')
+          .update('defaultProjectType', picked.value, vscode.ConfigurationTarget.Global);
+      }
 
       await updateDynamicContextKeys();
       treeProvider.refresh();
 
       vscode.window.showInformationMessage(
-        `Hosteday SDK Target set to "${picked.value}". Config & Firebase download tools are now enabled.`
+        workspaceFolder
+          ? tr("Hosteday SDK Target set to \"{0}\" for this workspace.", picked.value)
+          : tr("Default Hosteday SDK Target set to \"{0}\". New workspaces will use it unless they select a different target.", picked.value)
       );
     }
   );
@@ -385,9 +434,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const createStarterProjectCmd = vscode.commands.registerCommand(
     'hosteday.createStarterProject',
     async () => {
-      await starterGenerator.run();
-      treeProvider.refresh();
-      await updateDynamicContextKeys();
+      try {
+        await starterGenerator.run();
+        treeProvider.refresh();
+        await updateDynamicContextKeys();
+      } catch (error) {
+        await extensionErrorReporter.report(error, 'create starter project');
+      }
     }
   );
 
@@ -402,10 +455,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
       if (!configurator.getSelectedProjectType(workspaceFolder)) {
         const action = await vscode.window.showWarningMessage(
-          "Please select your project language/type first using 'Hosteday: Select Project Language / Type'.",
-          'Select Project Language / Type'
+          tr("Please select your project language/type first using 'Hosteday: Select Project Language / Type'."),
+          tr("Select Project Language / Type")
         );
-        if (action === 'Select Project Language / Type') {
+        if (action === tr("Select Project Language / Type")) {
           await vscode.commands.executeCommand('hosteday.selectProjectType');
         }
         return;
@@ -423,7 +476,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const syncResult = await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
-            title: `Downloading hosteday_config.json for ${environment.name}...`,
+            title: tr("Downloading hosteday_config.json for {0}...", environment.name),
           },
           async () => {
             const envConfig = await apiClient.getEnvironmentConfig(environment.id, false);
@@ -440,13 +493,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }
         const summary = configurator.formatSyncSummary(syncResult);
         if (syncResult.placedFiles.length > 0) {
-          vscode.window.showInformationMessage(`Hosteday Config — ${summary}`);
+          await fileChangePreview.showAppliedMessage(tr("Hosteday Config — {0}", summary));
         } else {
-          vscode.window.showWarningMessage(`Hosteday Config — ${summary}`);
+          vscode.window.showWarningMessage(tr("Hosteday Config — {0}", summary));
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        vscode.window.showErrorMessage(`Failed to download hosteday_config.json: ${message}`);
+        await extensionErrorReporter.report(error, 'download HosteDay configuration');
       }
     }
   );
@@ -463,10 +515,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const selectedType = configurator.getSelectedProjectType(workspaceFolder);
       if (!selectedType) {
         const action = await vscode.window.showWarningMessage(
-          "Please select your project language/type first using 'Hosteday: Select Project Language / Type'.",
-          'Select Project Language / Type'
+          tr("Please select your project language/type first using 'Hosteday: Select Project Language / Type'."),
+          tr("Select Project Language / Type")
         );
-        if (action === 'Select Project Language / Type') {
+        if (action === tr("Select Project Language / Type")) {
           await vscode.commands.executeCommand('hosteday.selectProjectType');
         }
         return;
@@ -474,7 +526,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
       if (selectedType === 'python') {
         vscode.window.showWarningMessage(
-          'Firebase client configs apply to Flutter, Kotlin, and Web projects only.'
+          tr("Firebase client configs apply to Flutter, Kotlin, and Web projects only.")
         );
         return;
       }
@@ -491,7 +543,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const syncResult = await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
-            title: `Fetching Firebase files for ${environment.name}...`,
+            title: tr("Fetching Firebase files for {0}...", environment.name),
           },
           async () => {
             const envConfig = await apiClient.getEnvironmentConfig(environment.id, true);
@@ -508,20 +560,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }
         const summary = configurator.formatSyncSummary(syncResult);
         if (syncResult.placedFiles.length > 0) {
-          vscode.window.showInformationMessage(`Firebase Setup — ${summary}`);
+          await fileChangePreview.showAppliedMessage(tr("Firebase Setup — {0}", summary));
         } else {
-          vscode.window.showWarningMessage(`Firebase Setup — ${summary}`);
+          vscode.window.showWarningMessage(tr("Firebase Setup — {0}", summary));
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        vscode.window.showErrorMessage(`Failed to fetch Firebase files: ${message}`);
+        await extensionErrorReporter.report(error, 'download Firebase configuration');
       }
     }
   );
 
   // Command: Contextual Code & Scaffold Wizard (Ctrl+Alt+H / Cmd+Alt+H)
   const codeWizardCmd = vscode.commands.registerCommand('hosteday.codeWizard', async () => {
-    await codeWizard.run();
+    try {
+      await codeWizard.run();
+    } catch (error) {
+      await extensionErrorReporter.report(error, 'generate contextual code');
+    }
   });
 
   // Command: Fetch & Place Hosteday & Firebase Config Files (Strict No Auto-Mkdir)
@@ -549,7 +604,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       );
       if (!prereq.ready) {
         vscode.window.showWarningMessage(
-          `Cannot place ${detectedPlatform} config files — missing required project paths: ${prereq.missingReasons.join(', ')}.`
+          tr("Cannot place {0} config files — missing required project paths: {1}.", detectedPlatform, prereq.missingReasons.join(', '))
         );
         return;
       }
@@ -558,7 +613,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const syncResult = await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
-            title: `Fetching Hosteday & Firebase config files for ${environment.name}...`,
+            title: tr("Fetching Hosteday & Firebase config files for {0}...", environment.name),
           },
           async () => {
             const envConfig = await apiClient.getEnvironmentConfig(environment.id, true);
@@ -571,15 +626,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           }
         );
 
+        if (!syncResult) {
+          return;
+        }
         const summary = configurator.formatSyncSummary(syncResult);
         if (syncResult.placedFiles.length > 0) {
-          vscode.window.showInformationMessage(`Hosteday Config Sync — ${summary}`);
+          await fileChangePreview.showAppliedMessage(tr("Hosteday Config Sync — {0}", summary));
         } else {
-          vscode.window.showWarningMessage(`Hosteday Config Sync — ${summary}`);
+          vscode.window.showWarningMessage(tr("Hosteday Config Sync — {0}", summary));
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        vscode.window.showErrorMessage(`Failed to fetch config files: ${message}`);
+        await extensionErrorReporter.report(error, 'synchronize workspace configuration');
       }
     }
   );
@@ -620,13 +677,57 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
-            title: `Opening Hosteday API Playground for ${target.environment.name}...`,
+            title: tr("Opening Hosteday API Playground for {0}...", target.environment.name),
           },
           () => ApiPlaygroundPanel.openOrShow(apiClient, configurator, target!)
         );
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        vscode.window.showErrorMessage(`Could not open API Playground: ${message}`);
+        if (error instanceof Error && error.name === 'AbortError') {
+          return;
+        }
+        await extensionErrorReporter.report(error, 'open API Playground');
+      }
+    }
+  );
+
+  const openModelGeneratorCmd = vscode.commands.registerCommand(
+    'hosteday.openModelGenerator',
+    async (launch?: ModelGeneratorLaunchOptions) => {
+      try {
+        if (!launch?.environment?.id) {
+          vscode.window.showWarningMessage(
+            tr('Open Generate Models from an environment in the HosteDay sidebar.')
+          );
+          return;
+        }
+        const workspaceFolder = await resolveWorkspaceFolder();
+        if (!workspaceFolder) {
+          return;
+        }
+        const environments =
+          treeProvider.getCachedEnvironments() ?? (await apiClient.listEnvironments());
+        const environment = environments.find(
+          (candidate) => candidate.id === launch.environment.id
+        );
+        if (!environment) {
+          throw new Error(tr('The selected environment is no longer available. Refresh the HosteDay sidebar and try again.'));
+        }
+        const tables = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: tr('Loading tables for {0}...', environment.name),
+            cancellable: false,
+          },
+          () => treeProvider.getEnvironmentTables(environment.id)
+        );
+        ApiModelGeneratorPanel.open(
+          workspaceFolder,
+          environment,
+          tables,
+          launch
+        );
+      } catch (error) {
+        await extensionErrorReporter.report(error, 'open API Model Generator');
       }
     }
   );
@@ -644,7 +745,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const envConfig = await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
-            title: `Fetching realtime config for ${environment.name}...`,
+            title: tr("Fetching realtime config for {0}...", environment.name),
           },
           () => apiClient.getEnvironmentConfig(environment.id, false)
         );
@@ -655,11 +756,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           'announcements';
 
         const channel = await vscode.window.showInputBox({
-          title: 'Hosteday: Listen to Realtime Channel',
-          prompt: `Enter channel name for "${environment.name}" (e.g. announcements, public-updates)`,
+          title: tr("Hosteday: Listen to Realtime Channel"),
+          prompt: tr("Enter channel name for \"{0}\" (e.g. announcements, public-updates)", environment.name),
           value: defaultChannel,
           ignoreFocusOut: true,
-          validateInput: (val) => (val.trim().length === 0 ? 'Channel name is required.' : null),
+          validateInput: (val) => (val.trim().length === 0 ? tr("Channel name is required.") : null),
         });
 
         if (!channel) {
@@ -668,11 +769,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
         realtimeMonitor.startListening(envConfig, channel);
         vscode.window.showInformationMessage(
-          `Listening to Hosteday realtime channel "${channel.trim()}" in Output > Hosteday Realtime.`
+          tr("Listening to Hosteday realtime channel \"{0}\" in Output > Hosteday Realtime.", channel.trim())
         );
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        vscode.window.showErrorMessage(`Failed to start realtime listener: ${message}`);
+        await extensionErrorReporter.report(error, 'start realtime listener');
       }
     }
   );
@@ -680,7 +780,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // Command: Stop Realtime Listener
   const stopRealtimeCmd = vscode.commands.registerCommand('hosteday.stopRealtime', () => {
     realtimeMonitor.stopListening(true);
-    vscode.window.showInformationMessage('Hosteday realtime listener stopped.');
+    vscode.window.showInformationMessage(tr("Hosteday realtime listener stopped."));
   });
 
   context.subscriptions.push(
@@ -699,6 +799,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     signInCmd,
     signInWithTokenCmd,
     signOutCmd,
+    undoLastGenerationCmd,
     refreshCmd,
     openDashboardCmd,
     linkEnvironmentCmd,
@@ -711,6 +812,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     codeWizardCmd,
     syncConfigFilesCmd,
     openApiPlaygroundCmd,
+    openModelGeneratorCmd,
     listenRealtimeCmd,
     stopRealtimeCmd
   );
@@ -728,7 +830,7 @@ async function resolveWorkspaceFolder(): Promise<vscode.WorkspaceFolder | undefi
   const folders = vscode.workspace.workspaceFolders;
   if (!folders || folders.length === 0) {
     vscode.window.showWarningMessage(
-      'Open a workspace folder first before running this Hosteday command.'
+      tr("Open a workspace folder first before running this Hosteday command.")
     );
     return undefined;
   }
@@ -736,7 +838,7 @@ async function resolveWorkspaceFolder(): Promise<vscode.WorkspaceFolder | undefi
     return folders[0];
   }
   return vscode.window.showWorkspaceFolderPick({
-    placeHolder: 'Select the workspace folder to configure for Hosteday',
+    placeHolder: tr("Select the workspace folder to configure for Hosteday"),
   });
 }
 
@@ -754,14 +856,13 @@ async function resolveEnvironment(
     try {
       environments = await apiClient.listEnvironments();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      vscode.window.showErrorMessage(`Could not load environments: ${message}`);
+      await extensionErrorReporter.report(error, 'load environments');
       return undefined;
     }
   }
 
   if (environments.length === 0) {
-    vscode.window.showWarningMessage('No Hosteday environments are available for your account.');
+    vscode.window.showWarningMessage(tr("No Hosteday environments are available for your account."));
     return undefined;
   }
 
@@ -773,13 +874,13 @@ async function resolveEnvironment(
   const picked = await vscode.window.showQuickPick(
     environments.map((env) => ({
       label: env.name,
-      description: `${env.role}${env.id === linkedId ? ' (Linked)' : ''}`,
+      description: `${env.role}${env.id === linkedId ? tr(" (Linked)") : ''}`,
       detail: env.project_domain || env.domain || env.id,
       environment: env,
     })),
     {
-      title: 'Select a Hosteday Environment',
-      placeHolder: 'Choose an environment from your Hosteday Cloud account',
+      title: tr("Select a Hosteday Environment"),
+      placeHolder: tr("Choose an environment from your Hosteday Cloud account"),
     }
   );
 
@@ -800,8 +901,9 @@ async function resolveLinkedOrPickedEnvironment(
     if (!environments) {
       try {
         environments = await apiClient.listEnvironments();
-      } catch {
-        environments = null;
+      } catch (error) {
+        await extensionErrorReporter.report(error, 'load linked environment');
+        return undefined;
       }
     }
     const matched = environments?.find((env) => env.id === linkedId);
@@ -820,7 +922,12 @@ async function updateDynamicContextKeys(): Promise<void> {
   const linkedId = cfg.get<string>('linkedEnvironmentId', '').trim();
   const hasLinkedEnv = linkedId.length > 0;
 
-  const rawProjectType = cfg.get<string>('projectType', '').trim().toLowerCase();
+  const rawProjectType = (
+    cfg.get<string>('projectType', '') ||
+    vscode.workspace.getConfiguration('hosteday').get<string>('defaultProjectType', '')
+  )
+    .trim()
+    .toLowerCase();
   const isValidProjectType =
     rawProjectType === 'flutter' ||
     rawProjectType === 'kotlin' ||

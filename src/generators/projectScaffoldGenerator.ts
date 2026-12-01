@@ -1,3 +1,4 @@
+import { t as tr } from '../localization/i18n';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -13,6 +14,8 @@ import {
 } from '../types/hosteday';
 import { filterActionsByScope } from '../wizard/contextualCodeWizard';
 import { WorkspaceConfigurator } from './workspaceConfigurator';
+import { fileChangePreview, PlannedFileChange } from './fileChangePreview';
+import { extensionErrorReporter } from '../errors/errorReporter';
 
 interface ScaffoldPickItem extends vscode.QuickPickItem, ScopedAction {
   readonly templateId: string;
@@ -39,7 +42,7 @@ export class ProjectScaffoldGenerator {
 
     if (!workspaceFolder) {
       vscode.window.showWarningMessage(
-        'Open a workspace folder first to use Hosteday: New...'
+        tr("Open a workspace folder first to use Hosteday: New...")
       );
       return;
     }
@@ -58,24 +61,53 @@ export class ProjectScaffoldGenerator {
     let linkedEnv: IdeEnvironment | null = null;
     let envConfig: IdeEnvironmentConfig | null = null;
     let tables: IdeTableSchema[] = [];
+    const environmentLoadFailures: Array<{ error: unknown; operation: string }> = [];
 
     if (linkedId) {
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: 'Loading Hosteday environment schema...',
+          title: tr("Loading Hosteday environment schema..."),
         },
         async () => {
           const [envs, cfg, schema] = await Promise.all([
-            this.apiClient.listEnvironments().catch(() => [] as IdeEnvironment[]),
-            this.apiClient.getEnvironmentConfig(linkedId, true).catch(() => null),
-            this.apiClient.getEnvironmentSchema(linkedId).catch(() => [] as IdeTableSchema[]),
+            this.apiClient.listEnvironments().catch((error: unknown) => {
+              extensionErrorReporter.log(error, 'load linked environments for scaffolding');
+              environmentLoadFailures.push({
+                error,
+                operation: 'load linked environments for scaffolding',
+              });
+              return [] as IdeEnvironment[];
+            }),
+            this.apiClient.getEnvironmentConfig(linkedId, true).catch((error: unknown) => {
+              extensionErrorReporter.log(error, 'load linked environment configuration');
+              environmentLoadFailures.push({
+                error,
+                operation: 'load linked environment configuration',
+              });
+              return null;
+            }),
+            this.apiClient.getEnvironmentSchema(linkedId).catch((error: unknown) => {
+              extensionErrorReporter.log(error, 'load schema for scaffolding');
+              environmentLoadFailures.push({
+                error,
+                operation: 'load schema for scaffolding',
+              });
+              return [] as IdeTableSchema[];
+            }),
           ]);
           linkedEnv = envs.find((e) => e.id === linkedId) ?? null;
           envConfig = cfg;
           tables = schema;
         }
       );
+    }
+
+    const loadFailure =
+      environmentLoadFailures.find((failure) => failure.operation.includes('schema')) ??
+      environmentLoadFailures[0];
+    if (loadFailure) {
+      await extensionErrorReporter.report(loadFailure.error, loadFailure.operation);
     }
 
     const selectedProjectType = this.configurator.getSelectedProjectType(workspaceFolder);
@@ -85,20 +117,23 @@ export class ProjectScaffoldGenerator {
       selectedProjectType,
       linkedEnv,
       envConfig,
-      tables
+      tables,
+      loadFailure
+        ? extensionErrorReporter.getUserMessage(loadFailure.error, loadFailure.operation)
+        : undefined
     );
     const items = filterActionsByScope(rawItems, 'explorer_files');
 
     if (items.length === 0) {
       vscode.window.showInformationMessage(
-        'No Hosteday file templates are available for this workspace.'
+        tr("No Hosteday file templates are available for this workspace.")
       );
       return;
     }
 
     const picked = await vscode.window.showQuickPick(items, {
-      title: `Hosteday: New... (${this.platformLabel(platform)})`,
-      placeHolder: 'Choose a Hosteday component or configuration template to create',
+      title: tr("Hosteday: New... ({0})", this.platformLabel(platform)),
+      placeHolder: tr("Choose a Hosteday component or configuration template to create"),
     });
 
     if (!picked) {
@@ -106,33 +141,18 @@ export class ProjectScaffoldGenerator {
     }
 
     if (picked.disabledReason) {
-      if (picked.disabledReason.includes('Select project language first')) {
+      if (picked.disabledReason.includes(tr("Select project language first"))) {
         const action = await vscode.window.showWarningMessage(
           picked.disabledReason,
-          'Select Project Language / Type'
+          tr("Select Project Language / Type")
         );
-        if (action === 'Select Project Language / Type') {
+        if (action === tr("Select Project Language / Type")) {
           await vscode.commands.executeCommand('hosteday.selectProjectType');
         }
       } else {
         vscode.window.showWarningMessage(picked.disabledReason);
       }
       return;
-    }
-
-    // One-Time Creation Guard: open existing file and ask explicit confirmation before overwriting
-    if (picked.existingFilePath && fs.existsSync(picked.existingFilePath)) {
-      const existingDoc = await vscode.workspace.openTextDocument(picked.existingFilePath);
-      await vscode.window.showTextDocument(existingDoc, { preview: false });
-
-      const choice = await vscode.window.showInformationMessage(
-        `"${this.rel(workspaceRoot, picked.existingFilePath)}" already exists. Keep existing file or overwrite?`,
-        'Keep Existing',
-        'Overwrite'
-      );
-      if (choice !== 'Overwrite') {
-        return;
-      }
     }
 
     await this.executeTemplate(
@@ -155,45 +175,52 @@ export class ProjectScaffoldGenerator {
     selectedProjectType: ConfigTargetPlatform | null,
     linkedEnv: IdeEnvironment | null,
     envConfig: IdeEnvironmentConfig | null,
-    tables: readonly IdeTableSchema[]
+    tables: readonly IdeTableSchema[],
+    environmentLoadError?: string
   ): ScaffoldPickItem[] {
     const configDisabled = !selectedProjectType
-      ? 'Select project language first'
-      : !linkedEnv || !envConfig
-        ? 'Requires a linked Hosteday environment (hosteday.linkedEnvironmentId).'
+      ? tr("Select project language first")
+      : environmentLoadError
+        ? environmentLoadError
+        : !linkedEnv || !envConfig
+        ? tr("Requires a linked Hosteday environment (hosteday.linkedEnvironmentId).")
         : undefined;
 
     const firebaseDisabled = !selectedProjectType
-      ? 'Select project language first'
+      ? tr("Select project language first")
       : selectedProjectType === 'python'
-        ? 'Firebase client configs apply to Flutter/Kotlin/Web'
-        : !linkedEnv || !envConfig
-          ? 'Requires a linked Hosteday environment (hosteday.linkedEnvironmentId).'
+        ? tr("Firebase client configs apply to Flutter/Kotlin/Web")
+        : environmentLoadError
+          ? environmentLoadError
+          : !linkedEnv || !envConfig
+          ? tr("Requires a linked Hosteday environment (hosteday.linkedEnvironmentId).")
           : undefined;
 
-    const tableDisabled = !linkedEnv
-      ? 'Requires a linked Hosteday environment.'
+    const tableDisabled = environmentLoadError
+      ? environmentLoadError
+      : !linkedEnv
+      ? tr("Requires a linked Hosteday environment.")
       : tables.length === 0
-        ? 'No tables found in the linked environment schema.'
+        ? tr("No tables found in the linked environment schema.")
         : undefined;
 
     if (platform === 'flutter') {
       const hasLib = this.dirExists(path.join(workspaceRoot, 'lib'));
-      const libMissing = hasLib ? undefined : 'Missing required directory: lib/';
+      const libMissing = hasLib ? undefined : tr("Missing required directory: lib/");
 
       return [
         this.makeItem(
           'fetch_hosteday_config',
           '$(file-code)',
-          'Download Hosteday Config (hosteday_config.json)',
-          'assets/hosteday_config.json (existing assets/ folder only)',
+          tr("Download Hosteday Config (hosteday_config.json)"),
+          tr("assets/hosteday_config.json (existing assets/ folder only)"),
           path.join(workspaceRoot, 'assets', 'hosteday_config.json'),
           configDisabled
         ),
         this.makeItem(
           'fetch_firebase_configs',
           '$(flame)',
-          'Setup Firebase Files (Android / iOS / Web)',
+          tr("Setup Firebase Files (Android / iOS / Web)"),
           'google-services.json, GoogleService-Info.plist, firebase-config.json & firebase-messaging-sw.js',
           undefined,
           firebaseDisabled
@@ -201,40 +228,40 @@ export class ProjectScaffoldGenerator {
         this.makeItem(
           'flutter_bootstrap',
           '$(rocket)',
-          'Hosteday Bootstrap Service',
-          'lib/services/hosteday_service.dart (initializeApp + connectivity + token refresh)',
+          tr("Hosteday Bootstrap Service"),
+          tr("lib/services/hosteday_service.dart (initializeApp + connectivity + token refresh)"),
           path.join(workspaceRoot, 'lib', 'services', 'hosteday_service.dart'),
           libMissing
         ),
         this.makeItem(
           'flutter_base_controller',
           '$(symbol-class)',
-          'Base Hosteday Controller',
-          'lib/controllers/base_hosteday_controller.dart (loading, HostedayException, HostedayPage)',
+          tr("Base Hosteday Controller"),
+          tr("lib/controllers/base_hosteday_controller.dart (loading, HostedayException, HostedayPage)"),
           path.join(workspaceRoot, 'lib', 'controllers', 'base_hosteday_controller.dart'),
           libMissing
         ),
         this.makeItem(
           'flutter_auth',
           '$(key)',
-          'Auth Controller & Service',
-          'lib/features/auth/auth_service.dart (signIn, register, reload, updateProfile, authStateChanges)',
+          tr("Auth Controller & Service"),
+          tr("lib/features/auth/auth_service.dart (signIn, register, reload, updateProfile, authStateChanges)"),
           path.join(workspaceRoot, 'lib', 'features', 'auth', 'auth_service.dart'),
           libMissing
         ),
         this.makeItem(
           'flutter_realtime',
           '$(radio-tower)',
-          'Realtime & Presence Manager',
-          'lib/services/realtime_service.dart (Public, Private, Presence & Whisper)',
+          tr("Realtime & Presence Manager"),
+          tr("lib/services/realtime_service.dart (Public, Private, Presence & Whisper)"),
           path.join(workspaceRoot, 'lib', 'services', 'realtime_service.dart'),
           libMissing
         ),
         this.makeItem(
           'table_module',
           '$(table)',
-          'Table Feature Module (Model + Repository + Controller)',
-          'Generate complete CRUD feature module from a live Hosteday table',
+          tr("Table Feature Module (Model + Repository + Controller)"),
+          tr("Generate complete CRUD feature module from a live Hosteday table"),
           undefined,
           libMissing ?? tableDisabled
         ),
@@ -245,14 +272,14 @@ export class ProjectScaffoldGenerator {
       const kotlinPkg = this.detectKotlinPackageDir(workspaceRoot);
       const kotlinMissing = kotlinPkg
         ? undefined
-        : 'Missing Android Kotlin source root (app/src/main/java or app/src/main/kotlin)';
+        : tr("Missing Android Kotlin source root (app/src/main/java or app/src/main/kotlin)");
       const baseDir = kotlinPkg?.dir ?? workspaceRoot;
 
       return [
         this.makeItem(
           'fetch_hosteday_config',
           '$(file-code)',
-          'Download Hosteday Config (hosteday_config.json)',
+          tr("Download Hosteday Config (hosteday_config.json)"),
           'app/src/main/assets/hosteday_config.json',
           path.join(workspaceRoot, 'app', 'src', 'main', 'assets', 'hosteday_config.json'),
           configDisabled
@@ -260,40 +287,40 @@ export class ProjectScaffoldGenerator {
         this.makeItem(
           'fetch_firebase_configs',
           '$(flame)',
-          'Setup Firebase Files (Android)',
-          'app/google-services.json (existing app/ folder only)',
+          tr("Setup Firebase Files (Android)"),
+          tr("app/google-services.json (existing app/ folder only)"),
           path.join(workspaceRoot, 'app', 'google-services.json'),
           firebaseDisabled
         ),
         this.makeItem(
           'kotlin_initializer',
           '$(rocket)',
-          'Hosteday Application Initializer',
-          'HostedayInitializer.kt (initializeFromAsset + FirebaseMessaging sync)',
+          tr("Hosteday Application Initializer"),
+          tr("HostedayInitializer.kt (initializeFromAsset + FirebaseMessaging sync)"),
           path.join(baseDir, 'HostedayInitializer.kt'),
           kotlinMissing
         ),
         this.makeItem(
           'kotlin_auth',
           '$(key)',
-          'Auth Repository & Session State',
-          'AuthRepository.kt (StateFlow<HostedayUser?> + login/register/signOut)',
+          tr("Auth Repository & Session State"),
+          tr("AuthRepository.kt (StateFlow<HostedayUser?> + login/register/signOut)"),
           path.join(baseDir, 'AuthRepository.kt'),
           kotlinMissing
         ),
         this.makeItem(
           'kotlin_realtime',
           '$(radio-tower)',
-          'Realtime & Presence Service',
-          'RealtimeService.kt (Coroutines WebSocket Public/Private/Presence)',
+          tr("Realtime & Presence Service"),
+          tr("RealtimeService.kt (Coroutines WebSocket Public/Private/Presence)"),
           path.join(baseDir, 'RealtimeService.kt'),
           kotlinMissing
         ),
         this.makeItem(
           'table_module',
           '$(table)',
-          'Table Feature Module (Data Model + Repository + ViewModel)',
-          'Generate @Serializable Model, Repository & ViewModel from a live table',
+          tr("Table Feature Module (Data Model + Repository + ViewModel)"),
+          tr("Generate @Serializable Model, Repository & ViewModel from a live table"),
           undefined,
           kotlinMissing ?? tableDisabled
         ),
@@ -307,38 +334,38 @@ export class ProjectScaffoldGenerator {
         this.makeItem(
           'fetch_hosteday_config',
           '$(file-code)',
-          'Download Hosteday Config (hosteday_config.json)',
-          'hosteday_config.json in workspace root',
+          tr("Download Hosteday Config (hosteday_config.json)"),
+          tr("hosteday_config.json in workspace root"),
           path.join(workspaceRoot, 'hosteday_config.json'),
           configDisabled
         ),
         this.makeItem(
           'fetch_firebase_configs',
           '$(flame)',
-          'Setup Firebase Files (Android / iOS / Web)',
-          'Client Firebase files',
+          tr("Setup Firebase Files (Android / iOS / Web)"),
+          tr("Client Firebase files"),
           undefined,
           firebaseDisabled
         ),
         this.makeItem(
           'python_service',
           '$(rocket)',
-          'Hosteday Client Lifespan / Service',
-          'hosteday_service.py (initialize_app / dispose for FastAPI & AsyncIO)',
+          tr("Hosteday Client Lifespan / Service"),
+          tr("hosteday_service.py (initialize_app / dispose for FastAPI & AsyncIO)"),
           path.join(pyRoot, 'hosteday_service.py')
         ),
         this.makeItem(
           'python_auth',
           '$(key)',
-          'Auth & Session Manager',
-          'auth_service.py (async login, register, reload, update_profile, sign_out)',
+          tr("Auth & Session Manager"),
+          tr("auth_service.py (async login, register, reload, update_profile, sign_out)"),
           path.join(pyRoot, 'auth_service.py')
         ),
         this.makeItem(
           'table_module',
           '$(table)',
-          'Table Feature Module (Dataclass Model + Async Repository)',
-          'Generate frozen @dataclass Model + async CRUD Repository from a live table',
+          tr("Table Feature Module (Dataclass Model + Async Repository)"),
+          tr("Generate frozen @dataclass Model + async CRUD Repository from a live table"),
           undefined,
           tableDisabled
         ),
@@ -350,15 +377,15 @@ export class ProjectScaffoldGenerator {
       this.makeItem(
         'fetch_hosteday_config',
         '$(file-code)',
-        'Download Hosteday Config (hosteday_config.json)',
-        'public/hosteday_config.json or hosteday_config.json',
+        tr("Download Hosteday Config (hosteday_config.json)"),
+        tr("public/hosteday_config.json or hosteday_config.json"),
         path.join(workspaceRoot, 'hosteday_config.json'),
         configDisabled
       ),
       this.makeItem(
         'fetch_firebase_configs',
         '$(flame)',
-        'Setup Firebase Files (Web)',
+        tr("Setup Firebase Files (Web)"),
         'firebase-config.json & firebase-messaging-sw.js',
         undefined,
         firebaseDisabled
@@ -386,7 +413,7 @@ export class ProjectScaffoldGenerator {
         ...scopeMeta,
         templateId,
         label: `$(lock) ${title}`,
-        description: `[Disabled — ${disabledReason}]`,
+        description: tr("[Disabled — {0}]", disabledReason),
         detail,
         disabledReason,
       };
@@ -397,7 +424,7 @@ export class ProjectScaffoldGenerator {
         ...scopeMeta,
         templateId,
         label: `$(check) ${title}`,
-        description: '[Already Exists]',
+        description: tr("[Already Exists]"),
         detail,
         existingFilePath: oneTimePath,
       };
@@ -439,10 +466,10 @@ export class ProjectScaffoldGenerator {
       const pickedTable = await vscode.window.showQuickPick(
         tables.map((t) => ({
           label: t.name,
-          description: `${t.columns.length} columns`,
+          description: tr("{0} columns", t.columns.length),
           table: t,
         })),
-        { placeHolder: 'Select a Hosteday table to scaffold' }
+        { placeHolder: tr("Select a Hosteday table to scaffold") }
       );
       if (!pickedTable) {
         return;
@@ -520,11 +547,16 @@ export class ProjectScaffoldGenerator {
         return;
     }
 
-    this.writeFileSafe(filePath, content);
+    const applied = await fileChangePreview.previewAndApply(workspaceRoot, [
+      { path: filePath, content },
+    ]);
+    if (!applied) {
+      return;
+    }
     const doc = await vscode.workspace.openTextDocument(filePath);
     await vscode.window.showTextDocument(doc, { preview: false });
-    vscode.window.showInformationMessage(
-      `Created ${this.rel(workspaceRoot, filePath)}.`
+    await fileChangePreview.showAppliedMessage(
+      tr("Created {0}.", this.rel(workspaceRoot, filePath))
     );
   }
 
@@ -546,6 +578,7 @@ export class ProjectScaffoldGenerator {
       : [{ name: 'id', type: 'bigint', primary: true, nullable: false }];
 
     const created: string[] = [];
+    const changes: PlannedFileChange[] = [];
 
     if (platform === 'flutter') {
       const libRoot = path.join(workspaceRoot, 'lib');
@@ -565,9 +598,11 @@ export class ProjectScaffoldGenerator {
         `${singularSnake}_controller.dart`
       );
 
-      this.writeFileSafe(modelPath, this.dartModelFile(className, cols));
-      this.writeFileSafe(repoPath, this.dartRepoFile(className, singularSnake, resource));
-      this.writeFileSafe(ctrlPath, this.dartControllerFile(className, singularSnake));
+      changes.push(
+        { path: modelPath, content: this.dartModelFile(className, cols) },
+        { path: repoPath, content: this.dartRepoFile(className, singularSnake, resource) },
+        { path: ctrlPath, content: this.dartControllerFile(className, singularSnake) }
+      );
 
       created.push(
         this.rel(workspaceRoot, modelPath),
@@ -585,9 +620,11 @@ export class ProjectScaffoldGenerator {
       const repoPath = path.join(featureDir, `${className}Repository.kt`);
       const vmPath = path.join(featureDir, `${className}ViewModel.kt`);
 
-      this.writeFileSafe(modelPath, this.kotlinModelFile(featurePkg, className, cols));
-      this.writeFileSafe(repoPath, this.kotlinRepoFile(featurePkg, className, resource));
-      this.writeFileSafe(vmPath, this.kotlinViewModelFile(featurePkg, className));
+      changes.push(
+        { path: modelPath, content: this.kotlinModelFile(featurePkg, className, cols) },
+        { path: repoPath, content: this.kotlinRepoFile(featurePkg, className, resource) },
+        { path: vmPath, content: this.kotlinViewModelFile(featurePkg, className) }
+      );
 
       created.push(
         this.rel(workspaceRoot, modelPath),
@@ -604,10 +641,12 @@ export class ProjectScaffoldGenerator {
       const initPath = path.join(featureDir, '__init__.py');
 
       if (!fs.existsSync(initPath)) {
-        this.writeFileSafe(initPath, '');
+        changes.push({ path: initPath, content: '' });
       }
-      this.writeFileSafe(modelPath, this.pythonModelFile(className, cols));
-      this.writeFileSafe(repoPath, this.pythonRepoFile(className, singularSnake, resource));
+      changes.push(
+        { path: modelPath, content: this.pythonModelFile(className, cols) },
+        { path: repoPath, content: this.pythonRepoFile(className, singularSnake, resource) }
+      );
 
       created.push(
         this.rel(workspaceRoot, modelPath),
@@ -618,8 +657,12 @@ export class ProjectScaffoldGenerator {
     }
 
     if (created.length > 0) {
-      vscode.window.showInformationMessage(
-        `Scaffolded "${table.name}" feature module: ${created.join(', ')}`
+      const applied = await fileChangePreview.previewAndApply(workspaceRoot, changes);
+      if (!applied) {
+        return;
+      }
+      await fileChangePreview.showAppliedMessage(
+        tr("Scaffolded \"{0}\" feature module: {1}", table.name, created.join(', '))
       );
     }
   }
@@ -1367,11 +1410,6 @@ export class ProjectScaffoldGenerator {
     } catch {
       return workspaceRoot;
     }
-  }
-
-  private writeFileSafe(filePath: string, content: string): void {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, content, 'utf8');
   }
 
   private dirExists(dirPath: string): boolean {

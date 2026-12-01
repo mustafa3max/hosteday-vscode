@@ -9,7 +9,7 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
   const nonce = crypto.randomBytes(16).toString('base64');
 
   return /* html */ `<!DOCTYPE html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -390,6 +390,8 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
     .status-note.ok { color: var(--hd-emerald); }
     .status-note.err { color: #EF4444; }
 
+    .mono, .json-editor, .response-viewer, .base-url, .final-url, code,
+    #pathInput, #resourceIdInput, #manualBearerInput, #loginEmailInput { direction: ltr; text-align: left; unicode-bidi: isolate; }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -542,6 +544,7 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
       </div>
       <div class="toolbar-group">
         <button id="copyResponseBtn" class="btn-secondary btn-sm" disabled>Copy Response JSON</button>
+        <button id="generateModelsBtn" class="btn-secondary btn-sm" disabled>Generate API Models</button>
         <button id="copySdkBtn" class="btn-secondary btn-sm" disabled>Copy as SDK Code</button>
       </div>
     </div>
@@ -553,6 +556,7 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
   <script nonce="${nonce}">
     (function () {
       const vscode = acquireVsCodeApi();
+      const tr = (key) => key;
 
       let state = {
         environmentName: '',
@@ -594,6 +598,7 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
       const finalUrlDisplay = $('finalUrlDisplay');
       const responseViewer = $('responseViewer');
       const copyResponseBtn = $('copyResponseBtn');
+      const generateModelsBtn = $('generateModelsBtn');
       const copySdkBtn = $('copySdkBtn');
 
       // Tabs switching
@@ -671,7 +676,7 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
         try {
           bodyEditor.value = JSON.stringify(JSON.parse(raw), null, 2);
         } catch (err) {
-          responseViewer.textContent = 'Invalid JSON in request body: ' + err.message;
+          responseViewer.textContent = tr("Invalid JSON in request body: ") + err.message;
         }
       });
 
@@ -683,12 +688,12 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
         const email = loginEmailInput.value.trim();
         const password = loginPasswordInput.value;
         if (!email || !password) {
-          loginFeedback.textContent = 'Please enter both email and password.';
+          loginFeedback.textContent = tr("Please enter both email and password.");
           loginFeedback.className = 'status-note err';
           return;
         }
         quickLoginBtn.disabled = true;
-        loginFeedback.textContent = 'Signing in via POST /api/auth/login...';
+        loginFeedback.textContent = tr("Signing in via POST /api/auth/login...");
         loginFeedback.className = 'status-note';
         vscode.postMessage({ type: 'quickLogin', email, password });
       });
@@ -703,7 +708,7 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
         vscode.postMessage({
           type: 'copyText',
           text: state.lastResponseBody,
-          label: 'Response JSON',
+          label: tr("Response JSON"),
         });
       });
 
@@ -712,7 +717,15 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
         vscode.postMessage({
           type: 'copyText',
           text: state.lastSdkCode,
-          label: 'SDK Code',
+          label: tr("SDK Code"),
+        });
+      });
+
+      generateModelsBtn.addEventListener('click', () => {
+        if (!state.lastResponseBody) return;
+        vscode.postMessage({
+          type: 'generateModels',
+          json: state.lastResponseBody,
         });
       });
 
@@ -806,14 +819,14 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
         const fieldEl = document.createElement('input');
         fieldEl.type = 'text';
         fieldEl.className = 'mono filter-field';
-        fieldEl.placeholder = cols.length ? 'column (e.g. ' + cols[0] + ')' : 'column_name';
+        fieldEl.placeholder = cols.length ? tr("column (e.g. ") + cols[0] + ')' : tr("column_name");
         fieldEl.value = field || '';
         fieldEl.setAttribute('list', 'activeColumnsDatalist');
 
         const valueEl = document.createElement('input');
         valueEl.type = 'text';
         valueEl.className = 'mono filter-value';
-        valueEl.placeholder = 'value (comma for multiple)';
+        valueEl.placeholder = tr("value (comma for multiple)");
         valueEl.value = value || '';
 
         const removeBtn = document.createElement('button');
@@ -861,13 +874,13 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
         const method = methodSelect.value;
         const path = pathInput.value.trim();
         if (!path) {
-          responseViewer.textContent = 'Please enter a resource path (e.g. notes) before sending.';
+          responseViewer.textContent = tr("Please enter a resource path (e.g. notes) before sending.");
           return;
         }
 
         sendBtn.disabled = true;
-        sendBtn.textContent = 'Sending...';
-        statusBadge.textContent = 'Pending...';
+        sendBtn.textContent = tr("Sending...");
+        statusBadge.textContent = tr("Pending...");
         statusBadge.className = 'badge badge-neutral';
 
         vscode.postMessage({
@@ -922,7 +935,7 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
       }
 
       function populatePresets() {
-        routePresetSelect.innerHTML = '<option value="">-- Select table or dynamic route --</option>';
+        routePresetSelect.replaceChildren(new Option(tr('-- Select table or dynamic route --'), ''));
 
         if (state.routes.length > 0) {
           const routesGroup = document.createElement('optgroup');
@@ -933,7 +946,7 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
             const tableName = route.table || route.table_name || rPath.split('/')[0] || '';
             const opt = document.createElement('option');
             opt.value = JSON.stringify({ method, path: rPath, tableName });
-            opt.textContent = method + ' /' + rPath + (route.auth_required ? ' (auth)' : '');
+            opt.textContent = method + ' /' + rPath + (route.auth_required ? tr(" (auth)") : '');
             routesGroup.appendChild(opt);
           }
           routePresetSelect.appendChild(routesGroup);
@@ -974,6 +987,7 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
           state.tables = payload.tables || [];
           state.routes = payload.routes || [];
           state.hasBearerToken = Boolean(payload.hasBearerToken);
+          state.hasProjectApiKey = Boolean(payload.hasProjectApiKey);
           state.authenticatedUserId =
             payload.authenticatedUserId !== undefined ? payload.authenticatedUserId : null;
 
@@ -983,10 +997,10 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
 
           const apiKeyBadge = $('apiKeyStatus');
           if (payload.hasProjectApiKey) {
-            apiKeyBadge.textContent = 'Active';
+            apiKeyBadge.textContent = tr("Active");
             apiKeyBadge.className = 'badge badge-2xx';
           } else {
-            apiKeyBadge.textContent = 'Not set';
+            apiKeyBadge.textContent = tr("Not set");
             apiKeyBadge.className = 'badge badge-neutral';
           }
 
@@ -1021,17 +1035,18 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
 
         if (msg.type === 'response') {
           sendBtn.disabled = false;
-          sendBtn.textContent = 'Send Request';
+          sendBtn.textContent = tr("Send Request");
 
           const res = msg.response;
           state.lastResponseBody = res.bodyText || '';
           state.lastSdkCode = res.sdkCode || '';
 
           copyResponseBtn.disabled = !state.lastResponseBody;
+          generateModelsBtn.disabled = !res.isJson || (res.sizeBytes || 0) > 1024 * 1024;
           copySdkBtn.disabled = !state.lastSdkCode;
 
           if (res.error) {
-            statusBadge.textContent = 'Error';
+            statusBadge.textContent = tr("Error");
             statusBadge.className = 'badge badge-5xx';
             durationBadge.classList.add('hidden');
             sizeBadge.classList.add('hidden');
@@ -1063,7 +1078,7 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
           if (res.isJson) {
             responseViewer.innerHTML = highlightJson(res.bodyText);
           } else {
-            responseViewer.textContent = res.bodyText || '(Empty response body)';
+            responseViewer.textContent = res.bodyText || tr("(Empty response body)");
           }
           return;
         }
@@ -1087,7 +1102,7 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
           state.hasBearerToken = false;
           state.authenticatedUserId = null;
           updateBearerBadge(false, null);
-          loginFeedback.textContent = 'Session token cleared.';
+          loginFeedback.textContent = tr("Session token cleared.");
           loginFeedback.className = 'status-note';
         }
       });
@@ -1114,11 +1129,12 @@ export function buildPlaygroundHtml(webview: vscode.Webview): string {
       function updateBearerBadge(hasToken, userLabel) {
         const badge = $('bearerStatus');
         if (hasToken) {
-          badge.textContent = userLabel ? 'Signed in: ' + userLabel : 'Token active';
+          state.bearerUserLabel = userLabel;
+          badge.textContent = userLabel ? tr("Signed in: ") + userLabel : tr("Token active");
           badge.className = 'badge badge-2xx';
           clearTokenBtn.classList.remove('hidden');
         } else {
-          badge.textContent = 'Not signed in';
+          badge.textContent = tr("Not signed in");
           badge.className = 'badge badge-neutral';
           clearTokenBtn.classList.add('hidden');
         }

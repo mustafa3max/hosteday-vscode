@@ -1,8 +1,11 @@
+import { t as tr } from '../localization/i18n';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { HostedayApiClient } from '../api/hostedayApiClient';
 import { ConfigTargetPlatform, IdeEnvironment } from '../types/hosteday';
+import { fileChangePreview, PlannedFileChange } from './fileChangePreview';
+import { extensionErrorReporter } from '../errors/errorReporter';
 import { WorkspaceConfigurator } from './workspaceConfigurator';
 
 interface GitTreeEntry {
@@ -40,24 +43,27 @@ const FALLBACK_PYTHON_VERSION = '0.1.0';
 /**
  * Fetches official Hosteday starter projects directly from GitHub repositories
  * (`mustafa3max/hosteday-flutter`, `hosteday-kotlin`, `hosteday-python`),
- * enforces a strict empty-workspace guard, downloads all files with progress,
+ * downloads all files with progress, previews every planned workspace change,
  * and auto-injects live Hosteday & Firebase config files when linked.
  */
 export class GithubStarterGenerator {
+  private readonly versionFallbacks: string[] = [];
+
   constructor(
     private readonly apiClient: HostedayApiClient,
     private readonly configurator: WorkspaceConfigurator
   ) {}
 
   public async run(): Promise<void> {
+    this.versionFallbacks.length = 0;
     // 1. Verify an open workspace folder exists
     const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
     if (!workspaceFolder) {
       const action = await vscode.window.showErrorMessage(
-        'No workspace folder is open. Please open an empty folder first to create a Hosteday starter project.',
-        'Open Folder...'
+        tr("No workspace folder is open. Please open an empty folder first to create a Hosteday starter project."),
+        tr("Open Folder...")
       );
-      if (action === 'Open Folder...') {
+      if (action === tr("Open Folder...")) {
         await vscode.commands.executeCommand('vscode.openFolder');
       }
       return;
@@ -67,10 +73,10 @@ export class GithubStarterGenerator {
     const platform = this.configurator.getSelectedProjectType(workspaceFolder);
     if (!platform) {
       const action = await vscode.window.showWarningMessage(
-        "Please select your project language/type first using 'Hosteday: Select Project Language / Type'.",
-        'Select Project Language / Type'
+        tr("Please select your project language/type first using 'Hosteday: Select Project Language / Type'."),
+        tr("Select Project Language / Type")
       );
-      if (action === 'Select Project Language / Type') {
+      if (action === tr("Select Project Language / Type")) {
         await vscode.commands.executeCommand('hosteday.selectProjectType');
       }
       return;
@@ -84,22 +90,19 @@ export class GithubStarterGenerator {
       treeData = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: `Fetching official examples from ${repoTarget.owner}/${repoTarget.repo}...`,
+          title: tr("Fetching official examples from {0}/{1}...", repoTarget.owner, repoTarget.repo),
         },
         () => this.fetchGitTree(repoTarget)
       );
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      vscode.window.showErrorMessage(
-        `Failed to fetch examples from GitHub (${repoTarget.owner}/${repoTarget.repo}): ${msg}`
-      );
+      await extensionErrorReporter.report(error, 'fetch starter examples from GitHub');
       return;
     }
 
     const examples = this.discoverExamples(platform, treeData.tree);
     if (examples.length === 0) {
       vscode.window.showWarningMessage(
-        `No starter examples were found in ${repoTarget.owner}/${repoTarget.repo}.`
+        tr("No starter examples were found in {0}/{1}.", repoTarget.owner, repoTarget.repo)
       );
       return;
     }
@@ -107,13 +110,13 @@ export class GithubStarterGenerator {
     const picked = await vscode.window.showQuickPick(
       examples.map((ex) => ({
         label: `$(repo) ${ex.name}`,
-        description: `${ex.files.length} files`,
+        description: tr("{0} files", ex.files.length),
         detail: `${repoTarget.owner}/${repoTarget.repo}/${ex.prefix} — ${ex.description}`,
         example: ex,
       })),
       {
-        title: `Create Full Starter Project (${platform})`,
-        placeHolder: `Select an official starter project from ${repoTarget.owner}/${repoTarget.repo}`,
+        title: tr("Create Full Starter Project ({0})", platform),
+        placeHolder: tr("Select an official starter project from {0}/{1}", repoTarget.owner, repoTarget.repo),
       }
     );
 
@@ -129,35 +132,30 @@ export class GithubStarterGenerator {
 
     // 4. Strict Empty Workspace Guard
     const existingEntries = await fs.promises.readdir(workspaceRoot);
-    let shouldWipe = false;
     if (existingEntries.length > 0) {
-      const confirmation = await vscode.window.showErrorMessage(
-        'WARNING: The current workspace folder is NOT empty. Creating a starter project requires a completely empty folder because all existing files and folders will be wiped and overwritten. Please open an empty folder first, or confirm to wipe this folder.',
+      const confirmation = await vscode.window.showWarningMessage(
+        tr("The workspace is not empty. HosteDay will not delete existing files. Any generated file that already exists will be shown in a Diff Editor and requires your approval before it is replaced."),
         { modal: true },
-        'Wipe Folder & Continue'
+        tr("Continue to Preview"),
+        tr("Cancel")
       );
 
-      if (confirmation !== 'Wipe Folder & Continue') {
+      if (confirmation !== tr("Continue to Preview")) {
         return;
       }
-      shouldWipe = true;
     }
 
-    // 5. Wipe (if confirmed) and download all files from GitHub with live progress
+    // 5. Download the starter into memory; do not touch the workspace before preview.
+    let plannedFiles: PlannedFileChange[] = [];
     try {
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: `Creating "${picked.example.name}" starter project...`,
+          title: tr("Creating \"{0}\" starter project...", picked.example.name),
           cancellable: true,
         },
         async (progress, token) => {
-          if (shouldWipe) {
-            progress.report({ message: 'Wiping existing workspace files...' });
-            await this.wipeDirectoryContents(workspaceRoot);
-          }
-
-          await this.downloadExampleFiles(
+          plannedFiles = await this.downloadExampleFiles(
             repoTarget,
             treeData.sha,
             picked.example,
@@ -166,13 +164,21 @@ export class GithubStarterGenerator {
             token
           );
 
-          progress.report({ message: 'Resolving latest official Hosteday SDK version...' });
-          await this.rewriteStarterManifestVersions(workspaceRoot, platform);
+          progress.report({ message: tr("Resolving latest official Hosteday SDK version...") });
+          plannedFiles = await this.rewriteStarterManifestVersions(
+            workspaceRoot,
+            platform,
+            plannedFiles
+          );
         }
       );
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      vscode.window.showErrorMessage(`Starter project download failed: ${msg}`);
+      await extensionErrorReporter.report(error, 'download starter project files');
+      return;
+    }
+
+    const applied = await fileChangePreview.previewAndApply(workspaceRoot, plannedFiles);
+    if (!applied) {
       return;
     }
 
@@ -191,8 +197,13 @@ export class GithubStarterGenerator {
     let configSummary = '';
     if (savedLinkedEnvId) {
       try {
+        let environmentDetailsUnavailable = false;
         const [envs, envConfig] = await Promise.all([
-          this.apiClient.listEnvironments().catch(() => [] as IdeEnvironment[]),
+          this.apiClient.listEnvironments().catch((error: unknown) => {
+            extensionErrorReporter.log(error, 'load linked environment details for starter');
+            environmentDetailsUnavailable = true;
+            return [] as IdeEnvironment[];
+          }),
           this.apiClient.getEnvironmentConfig(savedLinkedEnvId, true),
         ]);
         const env: IdeEnvironment = envs.find((e) => e.id === savedLinkedEnvId) ?? {
@@ -225,8 +236,13 @@ export class GithubStarterGenerator {
         if (placed.length > 0) {
           configSummary = ` Auto-configured: ${placed.join(', ')}.`;
         }
-      } catch {
-        // Non-fatal: starter files are already in place
+        if (environmentDetailsUnavailable) {
+          configSummary += tr(" Environment configuration loaded, but display details could not be verified.");
+        }
+      } catch (error) {
+        extensionErrorReporter.log(error, 'auto-configure generated starter');
+        configSummary =
+          ' Automatic environment configuration failed; use HosteDay Config Sync to retry.';
       }
     }
 
@@ -237,8 +253,11 @@ export class GithubStarterGenerator {
       await vscode.window.showTextDocument(doc, { preview: false });
     }
 
-    vscode.window.showInformationMessage(
-      `Hosteday starter project "${picked.example.name}" created (${picked.example.files.length} files).${configSummary}`
+    const versionSummary = this.versionFallbacks.length
+      ? ` Latest SDK versions could not be verified; fallback versions were used for ${this.versionFallbacks.join(', ')}.`
+      : '';
+    await fileChangePreview.showAppliedMessage(
+      tr("Hosteday starter project \"{0}\" created ({1} files).{2}{3}", picked.example.name, picked.example.files.length, configSummary, versionSummary)
     );
   }
 
@@ -270,12 +289,12 @@ export class GithubStarterGenerator {
     });
 
     if (!response.ok) {
-      throw new Error(`GitHub API returned HTTP ${response.status} ${response.statusText}`);
+      throw new Error(tr("GitHub API returned HTTP {0} {1}", response.status, response.statusText));
     }
 
     const data = (await response.json()) as GitTreeResponse;
     if (!data || !Array.isArray(data.tree)) {
-      throw new Error('Unexpected GitHub Git Trees API response.');
+      throw new Error(tr("Unexpected GitHub Git Trees API response."));
     }
     return data;
   }
@@ -297,15 +316,15 @@ export class GithubStarterGenerator {
       const exampleBlobs = blobs.filter((b) => b.path.startsWith('example/'));
       if (exampleBlobs.length > 0) {
         examples.push({
-          name: 'Flutter Full Example App',
+          name: tr("Flutter Full Example App"),
           prefix: 'example',
-          description: 'Complete Flutter app with Auth, CRUD, Realtime, Push & Themes',
+          description: tr("Complete Flutter app with Auth, CRUD, Realtime, Push & Themes"),
           files: exampleBlobs,
         });
       }
 
       // Any nested examples under `examples/<name>/`
-      this.collectSubdirExamples(blobs, 'examples', examples, 'Flutter example project');
+      this.collectSubdirExamples(blobs, 'examples', examples, tr("Flutter example project"));
       return examples;
     }
 
@@ -317,12 +336,12 @@ export class GithubStarterGenerator {
           examples.push({
             name: `Kotlin Android (${root})`,
             prefix: root,
-            description: 'Official Kotlin & Jetpack Compose Android starter app',
+            description: tr("Official Kotlin & Jetpack Compose Android starter app"),
             files: matched,
           });
         }
       }
-      this.collectSubdirExamples(blobs, 'examples', examples, 'Kotlin starter example');
+      this.collectSubdirExamples(blobs, 'examples', examples, tr("Kotlin starter example"));
       return examples;
     }
 
@@ -330,18 +349,18 @@ export class GithubStarterGenerator {
       const webBlobs = blobs.filter((b) => b.path.startsWith('examples/web/'));
       if (webBlobs.length > 0) {
         examples.push({
-          name: 'Hosteday Full-Stack Web App (SPA)',
+          name: tr("Hosteday Full-Stack Web App (SPA)"),
           prefix: 'examples/web',
-          description: 'Full-stack web starter with BFF auth, Realtime & Web Push',
+          description: tr("Full-stack web starter with BFF auth, Realtime & Web Push"),
           files: webBlobs,
         });
       }
-      this.collectSubdirExamples(blobs, 'examples', examples, 'Hosteday web/Python example');
+      this.collectSubdirExamples(blobs, 'examples', examples, tr("Hosteday web/Python example"));
       return examples;
     }
 
     // Python: collect each subdirectory under `examples/`
-    this.collectSubdirExamples(blobs, 'examples', examples, 'Official Python SDK example');
+    this.collectSubdirExamples(blobs, 'examples', examples, tr("Official Python SDK example"));
     return examples;
   }
 
@@ -409,17 +428,18 @@ export class GithubStarterGenerator {
     workspaceRoot: string,
     progress: vscode.Progress<{ message?: string; increment?: number }>,
     token: vscode.CancellationToken
-  ): Promise<void> {
+  ): Promise<PlannedFileChange[]> {
     const total = example.files.length;
     const prefixWithSlash = `${example.prefix}/`;
     let completed = 0;
+    const plannedFiles: PlannedFileChange[] = [];
 
     const queue = [...example.files];
 
     const worker = async (): Promise<void> => {
       while (queue.length > 0) {
         if (token.isCancellationRequested) {
-          throw new Error('Cancelled by user.');
+          throw new Error(tr("Cancelled by user."));
         }
         const entry = queue.shift();
         if (!entry) {
@@ -435,9 +455,12 @@ export class GithubStarterGenerator {
         }
 
         const content = await this.fetchBlobContent(target, treeSha, entry);
-        const destPath = path.join(workspaceRoot, relPath);
-        await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
-        await fs.promises.writeFile(destPath, content);
+        const destPath = path.resolve(workspaceRoot, relPath);
+        const relative = path.relative(workspaceRoot, destPath);
+        if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+          throw new Error(tr("Starter file path escapes the workspace: {0}", relPath));
+        }
+        plannedFiles.push({ path: destPath, content });
 
         completed++;
         progress.report({
@@ -452,6 +475,7 @@ export class GithubStarterGenerator {
       () => worker()
     );
     await Promise.all(workers);
+    return plannedFiles;
   }
 
   private async fetchBlobContent(
@@ -494,7 +518,7 @@ export class GithubStarterGenerator {
       }
     }
 
-    throw new Error(`Could not download "${entry.path}" (HTTP ${response.status}).`);
+    throw new Error(tr("Could not download \"{0}\" (HTTP {1}).", entry.path, response.status));
   }
 
   // ---------------------------------------------------------------------------
@@ -515,13 +539,16 @@ export class GithubStarterGenerator {
         },
       });
       if (!res.ok) {
-        return FALLBACK_FLUTTER_VERSION;
+        throw new Error(tr("pub.dev returned HTTP {0}.", res.status));
       }
       const data = (await res.json()) as { latest?: { version?: string } };
       const version = data?.latest?.version?.trim();
-      return version && version.length > 0 ? version : FALLBACK_FLUTTER_VERSION;
-    } catch {
-      return FALLBACK_FLUTTER_VERSION;
+      if (version && version.length > 0) {
+        return version;
+      }
+      throw new Error(tr("pub.dev returned no package version."));
+    } catch (error) {
+      return this.useFallbackVersion('Flutter', FALLBACK_FLUTTER_VERSION, error);
     }
   }
 
@@ -530,6 +557,7 @@ export class GithubStarterGenerator {
    * (`com.hosteday:hosteday-core`) or JitPack (`com.github.mustafa3max/hosteday-kotlin`).
    */
   public async fetchLatestKotlinVersion(): Promise<string> {
+    const failures: string[] = [];
     // 1. Try JitPack latest build API
     try {
       const jitRes = await fetch(
@@ -546,8 +574,8 @@ export class GithubStarterGenerator {
           return raw;
         }
       }
-    } catch {
-      // Fallback to Maven Central
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error));
     }
 
     // 2. Try Maven Central (`com.hosteday:hosteday-core`)
@@ -568,11 +596,15 @@ export class GithubStarterGenerator {
           return latest;
         }
       }
-    } catch {
-      // Fallback below
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error));
     }
 
-    return FALLBACK_KOTLIN_VERSION;
+    return this.useFallbackVersion(
+      'Kotlin',
+      FALLBACK_KOTLIN_VERSION,
+      new Error(failures.join(' ') || tr("No Kotlin SDK version was returned by JitPack or Maven Central."))
+    );
   }
 
   /**
@@ -588,51 +620,86 @@ export class GithubStarterGenerator {
         },
       });
       if (!res.ok) {
-        return FALLBACK_PYTHON_VERSION;
+        throw new Error(tr("PyPI returned HTTP {0}.", res.status));
       }
       const data = (await res.json()) as { info?: { version?: string } };
       const version = data?.info?.version?.trim();
-      return version && version.length > 0 ? version : FALLBACK_PYTHON_VERSION;
-    } catch {
-      return FALLBACK_PYTHON_VERSION;
+      if (version && version.length > 0) {
+        return version;
+      }
+      throw new Error(tr("PyPI returned no package version."));
+    } catch (error) {
+      return this.useFallbackVersion('Python', FALLBACK_PYTHON_VERSION, error);
     }
+  }
+
+  private useFallbackVersion(name: string, version: string, error: unknown): string {
+    this.versionFallbacks.push(`${name} (${version})`);
+    extensionErrorReporter.log(error, `resolve latest ${name} SDK version`);
+    return version;
   }
 
   private async rewriteStarterManifestVersions(
     workspaceRoot: string,
-    platform: ConfigTargetPlatform
-  ): Promise<void> {
+    platform: ConfigTargetPlatform,
+    plannedFiles: readonly PlannedFileChange[]
+  ): Promise<PlannedFileChange[]> {
+    const updatedFiles = [...plannedFiles];
+    const findIndex = (filePath: string): number =>
+      updatedFiles.findIndex((entry) => path.resolve(entry.path) === path.resolve(filePath));
+    const readStagedText = (filePath: string): { index: number; text: string } | null => {
+      const index = findIndex(filePath);
+      if (index < 0) {
+        return null;
+      }
+      const content = updatedFiles[index].content;
+      return {
+        index,
+        text: typeof content === 'string' ? content : Buffer.from(content).toString('utf8'),
+      };
+    };
+    const updateStagedText = (index: number, content: string): void => {
+      updatedFiles[index] = { ...updatedFiles[index], content };
+    };
+
     if (platform === 'flutter') {
       const pubspecPath = path.join(workspaceRoot, 'pubspec.yaml');
-      if (!fs.existsSync(pubspecPath)) {
-        return;
+      const staged = readStagedText(pubspecPath);
+      if (!staged) {
+        return updatedFiles;
       }
       const latestVersion = await this.fetchLatestPubVersion();
-      const raw = await fs.promises.readFile(pubspecPath, 'utf8');
+      const raw = staged.text;
       // Replace local `hosteday_flutter:\n    path: ../` while preserving YAML indentation
       const updated = raw.replace(
         /^([ \t]*)hosteday_flutter:\s*\r?\n[ \t]+path:\s*\.\.\/?[^\r\n]*/m,
         `$1hosteday_flutter: ^${latestVersion}`
       );
       if (updated !== raw) {
-        await fs.promises.writeFile(pubspecPath, updated, 'utf8');
+        updateStagedText(staged.index, updated);
       }
-      return;
+      return updatedFiles;
     }
 
     if (platform === 'kotlin') {
-      const latestVersion = await this.fetchLatestKotlinVersion();
       const gradleCandidates = [
         path.join(workspaceRoot, 'build.gradle.kts'),
         path.join(workspaceRoot, 'app', 'build.gradle.kts'),
         path.join(workspaceRoot, 'build.gradle'),
         path.join(workspaceRoot, 'app', 'build.gradle'),
       ];
-      for (const gradlePath of gradleCandidates) {
-        if (!fs.existsSync(gradlePath)) {
-          continue;
-        }
-        const raw = await fs.promises.readFile(gradlePath, 'utf8');
+      const stagedFiles = gradleCandidates
+        .map((gradlePath) => ({ gradlePath, staged: readStagedText(gradlePath) }))
+        .filter(
+          (entry): entry is { gradlePath: string; staged: { index: number; text: string } } =>
+            entry.staged !== null
+        );
+      if (stagedFiles.length === 0) {
+        return updatedFiles;
+      }
+      const latestVersion = await this.fetchLatestKotlinVersion();
+      for (const { staged } of stagedFiles) {
+        const raw = staged.text;
         let updated = raw.replace(
           /implementation\(\s*project\(\s*["']:hosteday-([a-z0-9-]+)["']\s*\)\s*\)/g,
           `implementation("com.hosteday:hosteday-$1:${latestVersion}")`
@@ -646,45 +713,43 @@ export class GithubStarterGenerator {
           `$1v${latestVersion}`
         );
         if (updated !== raw) {
-          await fs.promises.writeFile(gradlePath, updated, 'utf8');
+          updateStagedText(staged.index, updated);
         }
       }
-      return;
+      return updatedFiles;
     }
 
     // Python / Web (hosteday_python)
-    const latestVersion = await this.fetchLatestPyPiVersion();
     const reqPath = path.join(workspaceRoot, 'requirements.txt');
-    if (fs.existsSync(reqPath)) {
-      const raw = await fs.promises.readFile(reqPath, 'utf8');
+    const stagedRequirements = readStagedText(reqPath);
+    const pyprojectPath = path.join(workspaceRoot, 'pyproject.toml');
+    const stagedPyproject = readStagedText(pyprojectPath);
+    if (!stagedRequirements && !stagedPyproject) {
+      return updatedFiles;
+    }
+    const latestVersion = await this.fetchLatestPyPiVersion();
+    if (stagedRequirements) {
+      const raw = stagedRequirements.text;
       const updated = /^hosteday[_-]python.*$/im.test(raw)
         ? raw.replace(/^hosteday[_-]python.*$/im, `hosteday_python>=${latestVersion}`)
         : `${raw.replace(/\s*$/, '')}\nhosteday_python>=${latestVersion}\n`;
       if (updated !== raw) {
-        await fs.promises.writeFile(reqPath, updated, 'utf8');
+        updateStagedText(stagedRequirements.index, updated);
       }
     }
 
-    const pyprojectPath = path.join(workspaceRoot, 'pyproject.toml');
-    if (fs.existsSync(pyprojectPath)) {
-      const raw = await fs.promises.readFile(pyprojectPath, 'utf8');
+    if (stagedPyproject) {
+      const raw = stagedPyproject.text;
       const updated = raw.replace(
         /(["'])hosteday[_-]python(?:[><=!~][^"']*)?(\[[^\]]+\])?(?:[><=!~][^"']*)?\1/g,
         (_m, quote: string, extras: string | undefined) =>
           `${quote}hosteday_python${extras ?? ''}>=${latestVersion}${quote}`
       );
       if (updated !== raw) {
-        await fs.promises.writeFile(pyprojectPath, updated, 'utf8');
+        updateStagedText(stagedPyproject.index, updated);
       }
     }
-  }
-
-  private async wipeDirectoryContents(dirPath: string): Promise<void> {
-    const entries = await fs.promises.readdir(dirPath);
-    for (const name of entries) {
-      const fullPath = path.join(dirPath, name);
-      await fs.promises.rm(fullPath, { recursive: true, force: true });
-    }
+    return updatedFiles;
   }
 
   private findEntryFile(

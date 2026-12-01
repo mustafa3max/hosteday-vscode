@@ -1,3 +1,4 @@
+import { t as tr } from '../localization/i18n';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { HostedayApiClient } from '../api/hostedayApiClient';
@@ -9,6 +10,8 @@ import {
   MenuScope,
   ScopedAction,
 } from '../types/hosteday';
+import { fileChangePreview } from '../generators/fileChangePreview';
+import { extensionErrorReporter } from '../errors/errorReporter';
 
 type WizardLanguage = 'flutter' | 'kotlin' | 'python';
 
@@ -64,7 +67,7 @@ export class ContextualCodeWizard {
     const editor = vscode.window.activeTextEditor;
     if (!editor) {
       vscode.window.showWarningMessage(
-        'Open a saved .dart, .kt, or .py file first to launch the Hosteday Code & Scaffold Wizard.'
+        tr("Open a saved .dart, .kt, or .py file first to launch the Hosteday Code & Scaffold Wizard.")
       );
       return;
     }
@@ -72,7 +75,7 @@ export class ContextualCodeWizard {
     const document = editor.document;
     if (document.isUntitled) {
       vscode.window.showWarningMessage(
-        'Please save the current file to disk (.dart, .kt, or .py) before running the Hosteday Wizard.'
+        tr("Please save the current file to disk (.dart, .kt, or .py) before running the Hosteday Wizard.")
       );
       return;
     }
@@ -81,7 +84,7 @@ export class ContextualCodeWizard {
     if (!activeLang) {
       const ext = path.extname(document.fileName) || '(no extension)';
       vscode.window.showWarningMessage(
-        `Unsupported file extension "${ext}". Hosteday Code Wizard supports .dart (Flutter), .kt (Kotlin), and .py (Python) files.`
+        tr("Unsupported file extension \"{0}\". Hosteday Code Wizard supports .dart (Flutter), .kt (Kotlin), and .py (Python) files.", ext)
       );
       return;
     }
@@ -99,24 +102,53 @@ export class ContextualCodeWizard {
     let linkedEnv: IdeEnvironment | null = null;
     let envConfig: IdeEnvironmentConfig | null = null;
     let tables: IdeTableSchema[] = [];
+    const environmentLoadFailures: Array<{ error: unknown; operation: string }> = [];
 
     if (linkedId) {
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: 'Loading linked Hosteday environment context...',
+          title: tr("Loading linked Hosteday environment context..."),
         },
         async () => {
           const [envs, cfg, schema] = await Promise.all([
-            this.apiClient.listEnvironments().catch(() => [] as IdeEnvironment[]),
-            this.apiClient.getEnvironmentConfig(linkedId, true).catch(() => null),
-            this.apiClient.getEnvironmentSchema(linkedId).catch(() => [] as IdeTableSchema[]),
+            this.apiClient.listEnvironments().catch((error: unknown) => {
+              extensionErrorReporter.log(error, 'load linked environments for Code Wizard');
+              environmentLoadFailures.push({
+                error,
+                operation: 'load linked environments for Code Wizard',
+              });
+              return [] as IdeEnvironment[];
+            }),
+            this.apiClient.getEnvironmentConfig(linkedId, true).catch((error: unknown) => {
+              extensionErrorReporter.log(error, 'load linked configuration for Code Wizard');
+              environmentLoadFailures.push({
+                error,
+                operation: 'load linked configuration for Code Wizard',
+              });
+              return null;
+            }),
+            this.apiClient.getEnvironmentSchema(linkedId).catch((error: unknown) => {
+              extensionErrorReporter.log(error, 'load schema for Code Wizard');
+              environmentLoadFailures.push({
+                error,
+                operation: 'load schema for Code Wizard',
+              });
+              return [] as IdeTableSchema[];
+            }),
           ]);
           linkedEnv = envs.find((e) => e.id === linkedId) ?? null;
           envConfig = cfg;
           tables = schema;
         }
       );
+    }
+
+    const loadFailure =
+      environmentLoadFailures.find((failure) => failure.operation.includes('schema')) ??
+      environmentLoadFailures[0];
+    if (loadFailure) {
+      await extensionErrorReporter.report(loadFailure.error, loadFailure.operation);
     }
 
     // Step 2: Detect strict editor scope (editor_entrypoint vs editor_code_file) and filter actions
@@ -135,16 +167,16 @@ export class ContextualCodeWizard {
 
     if (tools.length === 0) {
       vscode.window.showInformationMessage(
-        'No pending Hosteday code actions for this file.'
+        tr("No pending Hosteday code actions for this file.")
       );
       return;
     }
 
     const scopeLabel =
-      currentScope === 'editor_entrypoint' ? 'Entrypoint' : 'Code File';
+      currentScope === 'editor_entrypoint' ? 'Entrypoint' : tr("Code File");
     const pickedTool = await vscode.window.showQuickPick(tools, {
-      title: `Hosteday ${this.languageTitle(activeLang)} (${scopeLabel}) — ${path.basename(document.fileName)}`,
-      placeHolder: 'Choose a Hosteday code action for this file',
+      title: tr("Hosteday {0} ({1}) — {2}", this.languageTitle(activeLang), scopeLabel, path.basename(document.fileName)),
+      placeHolder: tr("Choose a Hosteday code action for this file"),
     });
 
     if (!pickedTool) {
@@ -165,14 +197,14 @@ export class ContextualCodeWizard {
       }
 
       case 'scaffoldModule': {
-        const selectedTable = await this.pickTable(tables, 'Select a table to scaffold');
+        const selectedTable = await this.pickTable(tables, tr("Select a table to scaffold"));
         if (!selectedTable) {
           return;
         }
         const snippet = this.buildFullTableModule(activeLang, selectedTable);
         await this.insertCodeAtCursor(editor, snippet);
         vscode.window.showInformationMessage(
-          `Inserted full ${this.languageTitle(activeLang)} module for "${selectedTable.name}".`
+          tr("Inserted full {0} module for \"{1}\".", this.languageTitle(activeLang), selectedTable.name)
         );
         break;
       }
@@ -272,8 +304,8 @@ export class ContextualCodeWizard {
       this.makeToolItem({
         toolId: 'initSdk',
         icon: '$(rocket)',
-        title: 'Initialize Hosteday SDK in Current File',
-        detail: `Insert ${this.languageTitle(lang)} SDK import and initialization boilerplate`,
+        title: tr("Initialize Hosteday SDK in Current File"),
+        detail: tr("Insert {0} SDK import and initialization boilerplate", this.languageTitle(lang)),
         allowedScopes: ['editor_entrypoint'],
         excludedScopes: ['sidebar_toolbar', 'explorer_files', 'editor_code_file'],
         alreadyApplied: hasInitAlready,
@@ -285,8 +317,8 @@ export class ContextualCodeWizard {
         this.makeToolItem({
           toolId: 'insertRealtimePush',
           icon: '$(radio-tower)',
-          title: 'Insert Realtime & Push Notifications Setup',
-          detail: 'Insert Hosteday.realtime channel listeners and device token sync',
+          title: tr("Insert Realtime & Push Notifications Setup"),
+          detail: tr("Insert Hosteday.realtime channel listeners and device token sync"),
           allowedScopes: ['editor_entrypoint'],
           excludedScopes: ['sidebar_toolbar', 'explorer_files', 'editor_code_file'],
           alreadyApplied: hasRealtimeOrPushAlready,
@@ -302,8 +334,8 @@ export class ContextualCodeWizard {
         this.makeToolItem({
           toolId: 'scaffoldModule',
           icon: '$(symbol-class)',
-          title: 'Scaffold Table Module (Model + Repository)',
-          detail: 'Generate typed Model & Repository CRUD code for a live table',
+          title: tr("Scaffold Table Module (Model + Repository)"),
+          detail: tr("Generate typed Model & Repository CRUD code for a live table"),
           allowedScopes: ['editor_code_file'],
           excludedScopes: ['sidebar_toolbar', 'explorer_files', 'editor_entrypoint'],
           alreadyApplied: false,
@@ -315,8 +347,8 @@ export class ContextualCodeWizard {
       this.makeToolItem({
         toolId: 'insertAuth',
         icon: '$(key)',
-        title: 'Insert Auth Flow (Login, Register, Session)',
-        detail: 'Insert Hosteday.auth login, registration, profile reload, and sign-out flow',
+        title: tr("Insert Auth Flow (Login, Register, Session)"),
+        detail: tr("Insert Hosteday.auth login, registration, profile reload, and sign-out flow"),
         allowedScopes: ['editor_code_file'],
         excludedScopes: ['sidebar_toolbar', 'explorer_files', 'editor_entrypoint'],
         alreadyApplied: hasAuthAlready,
@@ -328,8 +360,8 @@ export class ContextualCodeWizard {
         this.makeToolItem({
           toolId: 'insertRealtimeListener',
           icon: '$(broadcast)',
-          title: 'Insert Realtime Channel Listener',
-          detail: 'Subscribe to a live Hosteday Public / Private / Presence channel',
+          title: tr("Insert Realtime Channel Listener"),
+          detail: tr("Subscribe to a live Hosteday Public / Private / Presence channel"),
           allowedScopes: ['editor_code_file'],
           excludedScopes: ['sidebar_toolbar', 'explorer_files', 'editor_entrypoint'],
           alreadyApplied: hasRealtimeAlready,
@@ -342,8 +374,8 @@ export class ContextualCodeWizard {
         this.makeToolItem({
           toolId: 'checkDrift',
           icon: '$(diff)',
-          title: `Check Schema Drift for '${matchedDriftTable.name}'`,
-          detail: 'Compare class fields in this file against live Hosteday table columns',
+          title: tr("Check Schema Drift for '{0}'", matchedDriftTable.name),
+          detail: tr("Compare class fields in this file against live Hosteday table columns"),
           allowedScopes: ['editor_code_file'],
           excludedScopes: ['sidebar_toolbar', 'explorer_files', 'editor_entrypoint'],
           alreadyApplied: false,
@@ -406,9 +438,9 @@ export class ContextualCodeWizard {
         ...base,
         toolId: params.toolId,
         label: `$(lock) ${params.title}`,
-        description: `[Disabled — ${params.disabledReason}]`,
+        description: tr("[Disabled — {0}]", params.disabledReason),
         detail: params.detail,
-        disabledReason: `${params.title} is disabled (${params.disabledReason}).`,
+        disabledReason: tr("{0} is disabled ({1}).", params.title, params.disabledReason),
       };
     }
     return {
@@ -467,7 +499,7 @@ export class ContextualCodeWizard {
       preselectedTable ??
       (await this.pickTable(
         tables,
-        'Select the live Hosteday table to compare against this file'
+        tr("Select the live Hosteday table to compare against this file")
       ));
     if (!selectedTable) {
       return;
@@ -513,7 +545,7 @@ export class ContextualCodeWizard {
       extraInFile.length === 0
     ) {
       vscode.window.showInformationMessage(
-        `No schema drift detected: "${path.basename(editor.document.fileName)}" matches live table "${selectedTable.name}" (${selectedTable.columns.length} columns).`
+        tr("No schema drift detected: \"{0}\" matches live table \"{1}\" ({2} columns).", path.basename(editor.document.fileName), selectedTable.name, selectedTable.columns.length)
       );
       return;
     }
@@ -564,7 +596,7 @@ export class ContextualCodeWizard {
     });
 
     vscode.window.showWarningMessage(
-      `Schema drift detected for "${selectedTable.name}": ${missingInFile.length} missing, ${typeMismatches.length} type mismatch(es), ${extraInFile.length} extra field(s).`
+      tr("Schema drift detected for \"{0}\": {1} missing, {2} type mismatch(es), {3} extra field(s).", selectedTable.name, missingInFile.length, typeMismatches.length, extraInFile.length)
     );
   }
 
@@ -1014,7 +1046,7 @@ export class ContextualCodeWizard {
     const picked = await vscode.window.showQuickPick(
       tables.map((t) => ({
         label: t.name,
-        description: `${t.columns.length} columns`,
+        description: tr("{0} columns", t.columns.length),
         table: t,
       })),
       { placeHolder }
@@ -1026,9 +1058,12 @@ export class ContextualCodeWizard {
     editor: vscode.TextEditor,
     code: string
   ): Promise<void> {
-    await editor.edit((editBuilder) => {
-      editBuilder.insert(editor.selection.active, code);
-    });
+    await fileChangePreview.previewTextDocumentEdit(
+      editor.document,
+      new vscode.Range(editor.selection.active, editor.selection.active),
+      code,
+      `Insert code in ${path.basename(editor.document.fileName)}`
+    );
   }
 
   private languageTitle(lang: WizardLanguage): string {

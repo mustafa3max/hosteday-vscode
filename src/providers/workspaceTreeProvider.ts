@@ -1,7 +1,10 @@
+import { t as tr } from '../localization/i18n';
 import * as vscode from 'vscode';
 import { strings } from '../subscriptions/i18n';
 import { HostedayApiClient } from '../api/hostedayApiClient';
 import { SessionManager } from '../auth/sessionManager';
+import { extensionErrorReporter } from '../errors/errorReporter';
+import { ModelGeneratorLaunchOptions } from '../generators/modelGeneratorTypes';
 import {
   IdeColumnSchema,
   IdeDynamicRoute,
@@ -14,6 +17,7 @@ export type HostedayTreeItem =
   | SdkTargetTreeItem
   | CreateStarterTreeItem
   | EnvironmentTreeItem
+  | GenerateModelsTreeItem
   | SchemaSectionTreeItem
   | CustomRoutesSectionTreeItem
   | TableTreeItem
@@ -33,21 +37,30 @@ export class SubscriptionsTreeItem extends vscode.TreeItem {
 export class CreateStarterTreeItem extends vscode.TreeItem {
   public readonly kind = 'createStarter' as const;
 
-  constructor(selectedType: string) {
-    super('Create Full Starter Project', vscode.TreeItemCollapsibleState.None);
+  constructor(selectedType: string | null, hasWorkspace: boolean) {
+    super(tr("Create Full Starter Project"), vscode.TreeItemCollapsibleState.None);
     this.contextValue = 'createStarter';
-    this.description = `Clone & initialize from official hosteday-${selectedType} examples`;
+    const enabled = Boolean(selectedType && hasWorkspace);
+    this.description = !selectedType
+      ? tr("Select SDK Target first")
+      : !hasWorkspace
+        ? tr("Open a workspace folder first")
+        : tr("Clone & initialize from official hosteday-{0} examples", selectedType);
     this.tooltip = new vscode.MarkdownString(
-      `Clone an official **hosteday-${selectedType}** starter project from GitHub into an empty workspace and auto-configure your linked environment.`
+      enabled
+        ? tr("Clone an official **hosteday-{0}** starter project from GitHub into the workspace and auto-configure your linked environment.", selectedType)
+        : tr("Select an SDK Target and open a workspace folder to enable starter project creation.")
     );
     this.iconPath = new vscode.ThemeIcon(
-      'rocket',
-      new vscode.ThemeColor('charts.green')
+      enabled ? 'rocket' : 'lock',
+      new vscode.ThemeColor(enabled ? 'charts.green' : 'disabledForeground')
     );
-    this.command = {
-      command: 'hosteday.createStarterProject',
-      title: 'Hosteday: Create Full Starter Project',
-    };
+    if (enabled) {
+      this.command = {
+        command: 'hosteday.createStarterProject',
+        title: tr("Hosteday: Create Full Starter Project"),
+      };
+    }
   }
 }
 
@@ -63,19 +76,19 @@ export class SdkTargetTreeItem extends vscode.TreeItem {
     };
     const friendly = labelMap[selectedType];
     const title = friendly
-      ? `SDK Target: ${friendly}`
-      : 'SDK Target: Not Selected — Click to Choose';
+      ? tr("SDK Target: {0}", friendly)
+      : tr("SDK Target: Not Selected — Click to Choose");
 
     super(title, vscode.TreeItemCollapsibleState.None);
     this.contextValue = 'sdkTarget';
-    this.description = friendly ? 'Click to change' : 'Required for Config & Firebase';
+    this.description = friendly ? tr("Click to change") : tr("Required for Config & Firebase");
     this.iconPath = new vscode.ThemeIcon(
       friendly ? 'layers' : 'lock',
       new vscode.ThemeColor(friendly ? 'charts.green' : 'charts.yellow')
     );
     this.command = {
       command: 'hosteday.selectProjectType',
-      title: 'Hosteday: Select Project Language / Type',
+      title: tr("Hosteday: Select Project Language / Type"),
     };
   }
 }
@@ -90,16 +103,16 @@ export class EnvironmentTreeItem extends vscode.TreeItem {
     super(environment.name, vscode.TreeItemCollapsibleState.Collapsed);
     this.contextValue = 'environment';
     const domain = environment.project_domain || environment.domain || '';
-    const linkedSuffix = isLinked ? ' (Linked)' : '';
+    const linkedSuffix = isLinked ? tr(" (Linked)") : '';
     const statusSuffix = environment.status ? ` • ${environment.status}` : '';
     this.description = `${environment.role}${statusSuffix}${linkedSuffix}`;
     this.tooltip = new vscode.MarkdownString(
       [
         `**${environment.name}**${linkedSuffix}`,
-        domain ? `- Domain: \`${domain}\`` : null,
-        `- Environment ID: \`${environment.id}\``,
-        `- Role: \`${environment.role}\``,
-        environment.status ? `- Status: \`${environment.status}\`` : null,
+        domain ? tr("- Domain: `{0}`", domain) : null,
+        tr("- Environment ID: `{0}`", environment.id),
+        tr("- Role: `{0}`", environment.role),
+        environment.status ? tr("- Status: `{0}`", environment.status) : null,
       ]
         .filter(Boolean)
         .join('\n')
@@ -111,13 +124,37 @@ export class EnvironmentTreeItem extends vscode.TreeItem {
   }
 }
 
+export class GenerateModelsTreeItem extends vscode.TreeItem {
+  public readonly kind = 'generateModels' as const;
+
+  constructor(public readonly environment: IdeEnvironment) {
+    super(tr('Generate Models'), vscode.TreeItemCollapsibleState.None);
+    this.contextValue = 'generateModels';
+    this.description = environment.name;
+    this.iconPath = new vscode.ThemeIcon('symbol-class');
+    const launchOptions: ModelGeneratorLaunchOptions = {
+      environment,
+      source: 'database',
+    };
+    this.command = {
+      command: 'hosteday.openModelGenerator',
+      title: tr('Generate Models'),
+      arguments: [launchOptions],
+    };
+    this.tooltip = tr('Generate models using only the schema from this environment.');
+  }
+}
+
 export class SchemaSectionTreeItem extends vscode.TreeItem {
   public readonly kind = 'schemaSection' as const;
 
   constructor(public readonly environment: IdeEnvironment) {
-    super('Tables & Schema', vscode.TreeItemCollapsibleState.Collapsed);
+    super(tr("Tables & Schema"), vscode.TreeItemCollapsibleState.Collapsed);
     this.contextValue = 'schemaSection';
     this.iconPath = new vscode.ThemeIcon('database');
+    this.tooltip = new vscode.MarkdownString(
+      tr("Expand to browse this environment’s tables, columns, SQL types, and available dynamic routes. Requires a signed-in HosteDay account and an environment you can access.")
+    );
   }
 }
 
@@ -128,7 +165,7 @@ export class CustomRoutesSectionTreeItem extends vscode.TreeItem {
     public readonly environment: IdeEnvironment,
     public readonly routes: readonly IdeDynamicRoute[]
   ) {
-    super('Custom Routes', vscode.TreeItemCollapsibleState.Collapsed);
+    super(tr("Custom Routes"), vscode.TreeItemCollapsibleState.Collapsed);
     this.contextValue = 'customRoutesSection';
     this.description = `${routes.length}`;
     this.iconPath = new vscode.ThemeIcon('globe');
@@ -150,15 +187,15 @@ export class TableTreeItem extends vscode.TreeItem {
       new Set(routes.map((r) => r.method.toUpperCase()))
     ).join('/');
     this.description = routeMethods
-      ? `${colCount} cols • ${routeMethods}`
-      : `${colCount} cols`;
+      ? tr("{0} cols • {1}", colCount, routeMethods)
+      : tr("{0} cols", colCount);
     this.tooltip = new vscode.MarkdownString(
       [
-        `**Table \`${table.name}\`**`,
-        `- Columns: ${colCount}`,
+        tr("**Table `{0}`**", table.name),
+        tr("- Columns: {0}", colCount),
         routes.length > 0
-          ? `- Dynamic Routes: ${routes.map((r) => `\`${r.method.toUpperCase()} ${r.path || r.uri || ''}\``).join(', ')}`
-          : '- Dynamic Routes: none',
+          ? tr("- Dynamic Routes: {0}", routes.map((r) => `\`${r.method.toUpperCase()} ${r.path || r.uri || ''}\``).join(', '))
+          : tr("- Dynamic Routes: none"),
       ].join('\n')
     );
     this.iconPath = new vscode.ThemeIcon('table');
@@ -178,7 +215,7 @@ export class ColumnTreeItem extends vscode.TreeItem {
       flags.push('PK');
     }
     if (column.nullable) {
-      flags.push('nullable');
+      flags.push(tr("nullable"));
     }
     this.description =
       flags.length > 0 ? `${typeLabel} (${flags.join(', ')})` : typeLabel;
@@ -198,7 +235,7 @@ export class RouteTreeItem extends vscode.TreeItem {
     const routePath = route.path || route.uri || '/';
     super(`${method} ${routePath}`, vscode.TreeItemCollapsibleState.None);
     this.contextValue = 'route';
-    const authLabel = route.auth_required ? 'auth' : 'public';
+    const authLabel = route.auth_required ? tr("auth") : tr("public");
     this.description = route.action ? `${route.action} • ${authLabel}` : authLabel;
     this.iconPath = new vscode.ThemeIcon('symbol-interface');
   }
@@ -207,10 +244,11 @@ export class RouteTreeItem extends vscode.TreeItem {
 export class InfoTreeItem extends vscode.TreeItem {
   public readonly kind = 'info' as const;
 
-  constructor(label: string, icon = 'info') {
+  constructor(label: string, icon = 'info', command?: vscode.Command) {
     super(label, vscode.TreeItemCollapsibleState.None);
     this.contextValue = 'info';
     this.iconPath = new vscode.ThemeIcon(icon);
+    this.command = command;
   }
 }
 
@@ -230,6 +268,9 @@ export class WorkspaceTreeProvider
   >();
   public readonly onDidChangeTreeData = this.changeEmitter.event;
 
+  private readonly guidanceEmitter = new vscode.EventEmitter<string | undefined>();
+  public readonly onDidChangeGuidance = this.guidanceEmitter.event;
+
   private environmentsCache: IdeEnvironment[] | null = null;
   private readonly detailsCache = new Map<string, CachedEnvironmentDetails>();
 
@@ -239,6 +280,7 @@ export class WorkspaceTreeProvider
   ) {}
 
   public refresh(): void {
+    this.guidanceEmitter.fire(undefined);
     this.environmentsCache = null;
     this.detailsCache.clear();
     this.changeEmitter.fire();
@@ -248,12 +290,19 @@ export class WorkspaceTreeProvider
     return this.environmentsCache;
   }
 
+  public async getEnvironmentTables(
+    environmentId: string
+  ): Promise<readonly IdeTableSchema[]> {
+    return (await this.loadEnvironmentDetails(environmentId)).tables;
+  }
+
   public getTreeItem(element: HostedayTreeItem): vscode.TreeItem {
     return element;
   }
 
   public async getChildren(element?: HostedayTreeItem): Promise<HostedayTreeItem[]> {
     const signedIn = await this.sessionManager.isSignedIn();
+    if (!element) { this.guidanceEmitter.fire(undefined); }
     if (!signedIn) {
       // Returning empty lets viewsWelcome render the sign-in CTA cleanly.
       return [];
@@ -266,6 +315,8 @@ export class WorkspaceTreeProvider
     switch (element.kind) {
       case 'environment':
         return this.getEnvironmentChildren(element.environment);
+      case 'generateModels':
+        return [];
       case 'schemaSection':
         return this.getSchemaSectionChildren(element.environment);
       case 'customRoutesSection':
@@ -279,20 +330,25 @@ export class WorkspaceTreeProvider
 
   private async getRootEnvironments(): Promise<HostedayTreeItem[]> {
     const folder = vscode.workspace.workspaceFolders?.[0];
-    const selectedType = vscode.workspace
-      .getConfiguration('hosteday', folder?.uri)
-      .get<string>('projectType', '')
+    const selectedType = (
+      vscode.workspace
+        .getConfiguration('hosteday', folder?.uri)
+        .get<string>('projectType', '') ||
+      vscode.workspace.getConfiguration('hosteday').get<string>('defaultProjectType', '')
+    )
       .trim()
       .toLowerCase();
-    const headerItems: HostedayTreeItem[] = [new SubscriptionsTreeItem(), new SdkTargetTreeItem(selectedType)];
     const hasSelectedProjectType =
       selectedType === 'flutter' ||
       selectedType === 'kotlin' ||
       selectedType === 'python' ||
       selectedType === 'web';
-    if (hasSelectedProjectType) {
-      headerItems.push(new CreateStarterTreeItem(selectedType));
-    }
+    const headerItems: HostedayTreeItem[] = [
+      new SubscriptionsTreeItem(),
+      new SdkTargetTreeItem(selectedType),
+      new CreateStarterTreeItem(hasSelectedProjectType ? selectedType : null, Boolean(folder)),
+    ];
+    if (!folder) { this.guidanceEmitter.fire(strings.onboardingOpenWorkspace); }
 
     try {
       const environments =
@@ -300,10 +356,37 @@ export class WorkspaceTreeProvider
       this.environmentsCache = environments;
 
       if (environments.length === 0) {
-        return [...headerItems, new InfoTreeItem('No Hosteday environments found.')];
+        if (!hasSelectedProjectType) {
+          headerItems.push(
+            new InfoTreeItem(strings.onboardingChooseSdk, 'layers', {
+              command: 'hosteday.selectProjectType',
+              title: strings.onboardingChooseSdk,
+            })
+          );
+        }
+        return [...headerItems, new InfoTreeItem(tr("No Hosteday environments found."))];
       }
 
-      const linkedId = this.getLinkedEnvironmentId();
+      const linkedId = folder ? this.getLinkedEnvironmentId() : '';
+      if (folder && (!linkedId || !environments.some((environment) => environment.id === linkedId))) {
+        headerItems.push(
+          new InfoTreeItem(strings.onboardingLinkEnvironment, 'cloud', {
+            command: 'hosteday.linkEnvironment',
+            title: strings.onboardingLinkEnvironment,
+          })
+        );
+      }
+      if (!hasSelectedProjectType) {
+        headerItems.push(
+          new InfoTreeItem(strings.onboardingChooseSdk, 'layers', {
+            command: 'hosteday.selectProjectType',
+            title: strings.onboardingChooseSdk,
+          })
+        );
+      }
+      if (linkedId && environments.some((environment) => environment.id === linkedId)) {
+        this.guidanceEmitter.fire(strings.onboardingFeatures);
+      }
       return [
         ...headerItems,
         ...environments.map(
@@ -311,15 +394,21 @@ export class WorkspaceTreeProvider
         ),
       ];
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return [...headerItems, new InfoTreeItem(`Error loading environments: ${message}`, 'error')];
+      extensionErrorReporter.log(error, 'load environments');
+      return [
+        ...headerItems,
+        new InfoTreeItem(extensionErrorReporter.getUserMessage(error, 'load environments'), 'error'),
+      ];
     }
   }
 
   private async getEnvironmentChildren(
     environment: IdeEnvironment
   ): Promise<HostedayTreeItem[]> {
-    const items: HostedayTreeItem[] = [new SchemaSectionTreeItem(environment)];
+    const items: HostedayTreeItem[] = [
+      new GenerateModelsTreeItem(environment),
+      new SchemaSectionTreeItem(environment),
+    ];
     try {
       const details = await this.loadEnvironmentDetails(environment.id);
       const tableNames = new Set(details.tables.map((t) => t.name.toLowerCase()));
@@ -330,8 +419,9 @@ export class WorkspaceTreeProvider
       if (unmappedRoutes.length > 0) {
         items.push(new CustomRoutesSectionTreeItem(environment, unmappedRoutes));
       }
-    } catch {
+    } catch (error) {
       // Schema section expansion will surface any error cleanly
+      extensionErrorReporter.log(error, 'load environment routes');
     }
     return items;
   }
@@ -342,7 +432,7 @@ export class WorkspaceTreeProvider
     try {
       const details = await this.loadEnvironmentDetails(environment.id);
       if (details.tables.length === 0) {
-        return [new InfoTreeItem('No tables found in this environment.')];
+        return [new InfoTreeItem(tr("No tables found in this environment."))];
       }
 
       const tableNames = new Set(details.tables.map((t) => t.name.toLowerCase()));
@@ -358,8 +448,8 @@ export class WorkspaceTreeProvider
         return new TableTreeItem(environment, table, mergedRoutes);
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return [new InfoTreeItem(`Error loading schema: ${message}`, 'error')];
+      extensionErrorReporter.log(error, 'load schema');
+      return [new InfoTreeItem(extensionErrorReporter.getUserMessage(error, 'load schema'), 'error')];
     }
   }
 
@@ -375,7 +465,7 @@ export class WorkspaceTreeProvider
       items.push(new RouteTreeItem(environment, route, table));
     }
     if (items.length === 0) {
-      return [new InfoTreeItem('No columns or routes found.')];
+      return [new InfoTreeItem(tr("No columns or routes found."))];
     }
     return items;
   }
@@ -390,7 +480,10 @@ export class WorkspaceTreeProvider
 
     const [tables, routes] = await Promise.all([
       this.apiClient.getEnvironmentSchema(environmentId),
-      this.apiClient.getEnvironmentRoutes(environmentId).catch(() => [] as IdeDynamicRoute[]),
+      this.apiClient.getEnvironmentRoutes(environmentId).catch((error: unknown) => {
+        extensionErrorReporter.log(error, 'load environment routes');
+        return [] as IdeDynamicRoute[];
+      }),
     ]);
 
     const details: CachedEnvironmentDetails = { tables, routes };
@@ -452,5 +545,6 @@ export class WorkspaceTreeProvider
 
   public dispose(): void {
     this.changeEmitter.dispose();
+    this.guidanceEmitter.dispose();
   }
 }

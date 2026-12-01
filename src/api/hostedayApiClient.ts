@@ -1,8 +1,10 @@
+import { t as tr } from '../localization/i18n';
 import { SessionManager } from '../auth/sessionManager';
 import {
   IdeDynamicRoute,
   IdeEnvironment,
   IdeEnvironmentConfig,
+  IdeTableRelation,
   IdeTableSchema,
   IdeUser,
 } from '../types/hosteday';
@@ -30,6 +32,7 @@ interface RequestOptions {
   readonly method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   readonly tokenOverride?: string;
   readonly body?: Record<string, unknown>;
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -51,7 +54,7 @@ export class HostedayApiClient {
     });
     const unwrapped = this.unwrapObject<IdeUser>(payload, ['user', 'data']);
     if (!unwrapped || typeof unwrapped !== 'object') {
-      throw new HostedayApiError('Invalid response from /api/ide/me.', 500, payload);
+      throw new HostedayApiError(tr("Invalid response from /api/ide/me."), 500, payload);
     }
     return unwrapped;
   }
@@ -82,18 +85,19 @@ export class HostedayApiClient {
    */
   public async getEnvironmentConfig(
     environmentId: string,
-    includeFirebaseFiles = true
+    includeFirebaseFiles = true,
+    signal?: AbortSignal
   ): Promise<IdeEnvironmentConfig> {
     const encodedId = encodeURIComponent(environmentId);
     const query = includeFirebaseFiles ? '?include_firebase_files=1' : '';
     const payload = await this.request<unknown>(
       `/api/ide/environments/${encodedId}/config${query}`,
-      { method: 'GET' }
+      { method: 'GET', signal }
     );
     const config = this.unwrapObject<IdeEnvironmentConfig>(payload, ['config', 'data']);
     if (!config || typeof config !== 'object') {
       throw new HostedayApiError(
-        `Invalid environment configuration payload for "${environmentId}".`,
+        tr("Invalid environment configuration payload for \"{0}\".", environmentId),
         500,
         payload
       );
@@ -143,11 +147,14 @@ export class HostedayApiClient {
    * Fetches database tables, columns, SQL types, and per-table dynamic routes.
    * Reads `response.data?.tables` with backward compatibility for root-level arrays/objects.
    */
-  public async getEnvironmentSchema(environmentId: string): Promise<IdeTableSchema[]> {
+  public async getEnvironmentSchema(
+    environmentId: string,
+    signal?: AbortSignal
+  ): Promise<IdeTableSchema[]> {
     const encodedId = encodeURIComponent(environmentId);
     const payload = await this.request<unknown>(
       `/api/ide/environments/${encodedId}/schema`,
-      { method: 'GET' }
+      { method: 'GET', signal }
     );
 
     const rawTables = this.extractSchemaTablesArray(payload);
@@ -199,10 +206,37 @@ export class HostedayApiClient {
           table: route.table || route.table_name || name,
         }))
       : [];
+    const rawRelations = Array.isArray(raw.relations)
+      ? raw.relations
+      : Array.isArray(raw.relationships)
+        ? raw.relationships
+        : [];
+    const relations = rawRelations
+      .filter(
+        (relation): relation is Record<string, unknown> =>
+          Boolean(relation && typeof relation === 'object' && !Array.isArray(relation))
+      )
+      .map((relation): IdeTableRelation => ({
+        name: this.readOptionalString(relation.name ?? relation.alias),
+        type: this.readOptionalString(relation.type ?? relation.kind),
+        relation_type: this.readOptionalString(relation.relation_type),
+        cardinality: this.readOptionalString(relation.cardinality),
+        column: this.readOptionalString(relation.column ?? relation.local_column),
+        foreign_key: this.readOptionalString(relation.foreign_key),
+        related_table: this.readOptionalString(
+          relation.related_table ?? relation.referenced_table ?? relation.target_table ?? relation.table
+        ),
+        referenced_table: this.readOptionalString(relation.referenced_table),
+        target_table: this.readOptionalString(relation.target_table),
+        table: this.readOptionalString(relation.table),
+        foreign_column: this.readOptionalString(relation.foreign_column),
+        referenced_column: this.readOptionalString(relation.referenced_column),
+      }));
 
     return {
       name,
       columns,
+      relations,
       routes,
       row_count: typeof raw.row_count === 'number' ? raw.row_count : undefined,
       resource_path:
@@ -210,32 +244,47 @@ export class HostedayApiClient {
     };
   }
 
+  private readOptionalString(value: unknown): string | undefined {
+    return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  }
+
   /**
    * `GET /api/ide/environments/{environment_id}/routes`
    * Fetches dynamic tenant routes (`tenant_routes`) configured for the environment.
    */
-  public async getEnvironmentRoutes(environmentId: string): Promise<IdeDynamicRoute[]> {
+  public async getEnvironmentRoutes(
+    environmentId: string,
+    signal?: AbortSignal
+  ): Promise<IdeDynamicRoute[]> {
     const encodedId = encodeURIComponent(environmentId);
     const payload = await this.request<unknown>(
       `/api/ide/environments/${encodedId}/routes`,
-      { method: 'GET' }
+      { method: 'GET', signal }
     );
     return this.unwrapArray<IdeDynamicRoute>(payload, ['routes', 'tenant_routes', 'data']);
   }
 
-  public async listSubscriptionPlans(): Promise<SubscriptionPlan[]> {
-    const result = await this.request<{ data: SubscriptionPlan[] }>('/api/v1/subscriptions/plans');
-    if (!Array.isArray(result.data)) { throw new HostedayApiError('Invalid plans response', 500); }
+  public async listSubscriptionPlans(signal?: AbortSignal): Promise<SubscriptionPlan[]> {
+    const result = await this.request<{ data: SubscriptionPlan[] }>(
+      '/api/v1/subscriptions/plans',
+      { signal }
+    );
+    if (!Array.isArray(result.data)) { throw new HostedayApiError(tr("Invalid plans response"), 500); }
     return result.data.filter(plan => plan.available === true && typeof plan.id === 'string' && typeof plan.name === 'string' && typeof plan.yearly_price === 'string' && Number.isFinite(Number(plan.yearly_price)) && typeof plan.currency === 'string' && Array.isArray(plan.features));
   }
 
-  public async createSubscriptionCheckout(planId: string): Promise<string> {
+  public async createSubscriptionCheckout(
+    planId: string,
+    signal?: AbortSignal
+  ): Promise<string> {
     const result = await this.request<{ data: { checkout_url: string } }>(
-      `/api/v1/subscriptions/plans/${encodeURIComponent(planId)}/checkout`, { method: 'POST', body: {} });
+      `/api/v1/subscriptions/plans/${encodeURIComponent(planId)}/checkout`,
+      { method: 'POST', body: {}, signal }
+    );
     const value = result.data?.checkout_url;
     const url = new URL(value);
     if (url.protocol !== 'https:' || url.hostname !== 'dash.hosteday.com' || url.username || url.password || (url.port && url.port !== '443')) {
-      throw new HostedayApiError('Invalid checkout URL', 500);
+      throw new HostedayApiError(tr("Invalid checkout URL"), 500);
     }
     return value;
   }
@@ -244,7 +293,7 @@ export class HostedayApiClient {
     const token = options.tokenOverride ?? (await this.sessionManager.getToken());
     if (!token) {
       throw new HostedayApiError(
-        'You are not signed in to Hosteday Cloud. Run "Hosteday: Sign In" first.',
+        tr("You are not signed in to Hosteday Cloud. Run \"Hosteday: Sign In\" first."),
         401
       );
     }
@@ -261,6 +310,7 @@ export class HostedayApiClient {
       method: options.method ?? 'GET',
       redirect: 'error',
       headers,
+      signal: options.signal,
     };
 
     if (options.body !== undefined) {
@@ -272,9 +322,12 @@ export class HostedayApiClient {
     try {
       response = await fetch(targetUrl.toString(), init);
     } catch (err) {
+      if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw err;
+      }
       const detail = err instanceof Error ? err.message : String(err);
       throw new HostedayApiError(
-        `Network error while contacting ${baseUrl}: ${detail}`,
+        tr("Network error while contacting {0}: {1}", baseUrl, detail),
         0,
         err
       );
@@ -284,7 +337,11 @@ export class HostedayApiClient {
     const parsed = this.tryParseJson(rawText);
 
     if (!response.ok) {
-      throw this.buildHttpError(response, parsed, rawText);
+      const error = this.buildHttpError(response, parsed, rawText);
+      if (response.status === 401 && !options.tokenOverride) {
+        await this.sessionManager.clearSession();
+      }
+      throw error;
     }
 
     if (response.status === 204 || rawText.trim().length === 0) {
@@ -304,7 +361,7 @@ export class HostedayApiClient {
       base = new URL(baseUrl);
     } catch {
       throw new HostedayApiError(
-        `Invalid hosteday.dashboardUrl "${baseUrl}". Expected https://dash.hosteday.com.`,
+        tr("Invalid hosteday.dashboardUrl \"{0}\". Expected https://dash.hosteday.com.", baseUrl),
         400
       );
     }
@@ -317,20 +374,20 @@ export class HostedayApiClient {
 
     if (base.protocol !== 'https:' || !isAllowedHost) {
       throw new HostedayApiError(
-        `Origin Lock blocked request to "${base.origin}". Tokens may only be sent to https://dash.hosteday.com or *.hosteday.com.`,
+        tr("Origin Lock blocked request to \"{0}\". Tokens may only be sent to https://dash.hosteday.com or *.hosteday.com.", base.origin),
         403
       );
     }
 
     if (path.includes('..')) {
-      throw new HostedayApiError('Path Traversal Guard: ".." segments are not allowed.', 400);
+      throw new HostedayApiError(tr("Path Traversal Guard: \"..\" segments are not allowed."), 400);
     }
 
     const normalizedPath = path.startsWith('/') ? path : `/${path}`;
     const resolved = new URL(normalizedPath, base.origin);
     if (resolved.origin !== base.origin) {
       throw new HostedayApiError(
-        'Origin Lock violation: resolved request URL does not match Control Plane origin.',
+        tr("Origin Lock violation: resolved request URL does not match Control Plane origin."),
         403
       );
     }
@@ -348,7 +405,7 @@ export class HostedayApiClient {
     if (status === 401) {
       return new HostedayApiError(
         serverMessage ||
-          'Your Hosteday session is invalid or has expired (401). Please sign in again.',
+          tr("Your Hosteday session is invalid or has expired (401). Please sign in again."),
         401,
         parsed
       );
@@ -357,7 +414,7 @@ export class HostedayApiClient {
     if (status === 403) {
       return new HostedayApiError(
         serverMessage ||
-          'You do not have permission to access this Hosteday resource (403).',
+          tr("You do not have permission to access this Hosteday resource (403)."),
         403,
         parsed
       );
@@ -365,7 +422,7 @@ export class HostedayApiClient {
 
     if (status === 422) {
       return new HostedayApiError(
-        serverMessage || 'Hosteday rejected the request due to validation errors (422).',
+        serverMessage || tr("Hosteday rejected the request due to validation errors (422)."),
         422,
         parsed
       );
@@ -376,10 +433,10 @@ export class HostedayApiClient {
       const retryAfterSeconds = retryHeader ? (/^\d+$/.test(retryHeader) ? Number(retryHeader) : Math.max(0, Math.ceil((Date.parse(retryHeader) - Date.now()) / 1000))) : undefined;
       const retryNote =
         retryAfterSeconds && Number.isFinite(retryAfterSeconds)
-          ? ` Retry after ${retryAfterSeconds}s.`
+          ? tr(" Retry after {0}s.", retryAfterSeconds)
           : '';
       return new HostedayApiError(
-        (serverMessage || 'Rate limit exceeded (429).') + retryNote,
+        (serverMessage || tr("Rate limit exceeded (429).")) + retryNote,
         429,
         parsed,
         Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined
@@ -387,7 +444,7 @@ export class HostedayApiClient {
     }
 
     return new HostedayApiError(
-      serverMessage || `Hosteday API request failed with HTTP ${status}.`,
+      serverMessage || tr("Hosteday API request failed with HTTP {0}.", status),
       status,
       parsed
     );
