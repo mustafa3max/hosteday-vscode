@@ -2,6 +2,18 @@
 
 All notable changes to **Hosteday for VS Code** (`hosteday-vscode`) are documented in this file.
 
+## [1.1.2] - 2026-12-16
+
+- Add a dedicated Developer section to each environment in the workspace explorer.
+- Add remote log explorer with directory navigation, file names, sizes, and modification information.
+- Open remote log files directly in VS Code using read-only virtual documents.
+- Add log severity highlighting for Emergency, Alert, Critical, Error, Warning, Notice, Info, and Debug levels.
+- Add log filtering by severity level and text search, preserving multiline entries and stack traces.
+- Add a remote log refresh command that reloads the existing editor tab.
+- Add remote log file deletion with explicit confirmation and automatic editor tab closure.
+- Add dedicated Refresh and Filter actions to the remote log editor toolbar.
+- Update the HosteDay activity bar icon resource.
+
 ## [1.1.1] - 2026-12-01
 
 - Add behavior tests for authentication/session restore, API and schema responses, generators, Realtime reconnects, subscriptions, onboarding, and extension lifecycle.

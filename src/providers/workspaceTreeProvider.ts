@@ -1,7 +1,7 @@
 import { t as tr } from '../localization/i18n';
 import * as vscode from 'vscode';
 import { strings } from '../subscriptions/i18n';
-import { HostedayApiClient } from '../api/hostedayApiClient';
+import { HostedayApiClient, EnvironmentLogEntry } from '../api/hostedayApiClient';
 import { SessionManager } from '../auth/sessionManager';
 import { extensionErrorReporter } from '../errors/errorReporter';
 import { ModelGeneratorLaunchOptions } from '../generators/modelGeneratorTypes';
@@ -19,6 +19,10 @@ export type HostedayTreeItem =
   | EnvironmentTreeItem
   | GenerateModelsTreeItem
   | SchemaSectionTreeItem
+  | DeveloperSectionTreeItem
+  | LogsTreeItem
+  | LogDirectoryTreeItem
+  | LogEntryTreeItem
   | CustomRoutesSectionTreeItem
   | TableTreeItem
   | ColumnTreeItem
@@ -155,6 +159,77 @@ export class SchemaSectionTreeItem extends vscode.TreeItem {
     this.tooltip = new vscode.MarkdownString(
       tr("Expand to browse this environment’s tables, columns, SQL types, and available dynamic routes. Requires a signed-in HosteDay account and an environment you can access.")
     );
+  }
+}
+
+export class DeveloperSectionTreeItem extends vscode.TreeItem {
+  public readonly kind = 'developerSection' as const;
+
+  constructor(public readonly environment: IdeEnvironment) {
+    super('Developer', vscode.TreeItemCollapsibleState.Collapsed);
+    this.contextValue = 'developerSection';
+    this.iconPath = new vscode.ThemeIcon('tools');
+    this.tooltip = 'Developer tools for this environment.';
+  }
+}
+
+export class LogsTreeItem extends vscode.TreeItem {
+  public readonly kind = 'logs' as const;
+
+  constructor(
+    public readonly environment: IdeEnvironment,
+    public readonly path = ''
+  ) {
+    super(
+      path ? path.split('/').pop() || 'Logs' : 'Logs',
+      vscode.TreeItemCollapsibleState.Collapsed
+    );
+    this.contextValue = 'environmentLogs';
+    this.iconPath = new vscode.ThemeIcon('folder');
+    this.description = path ? undefined : 'storage/logs';
+    this.tooltip = path
+      ? `Browse ${path}`
+      : `Browse log files for ${environment.name}.`;
+  }
+}
+
+export class LogDirectoryTreeItem extends vscode.TreeItem {
+  public readonly kind = 'logDirectory' as const;
+
+  constructor(
+    public readonly environment: IdeEnvironment,
+    public readonly entry: EnvironmentLogEntry
+  ) {
+    super(entry.name, vscode.TreeItemCollapsibleState.Collapsed);
+    this.contextValue = 'environmentLogDirectory';
+    this.iconPath = new vscode.ThemeIcon('folder');
+    this.tooltip = entry.path;
+  }
+}
+
+export class LogEntryTreeItem extends vscode.TreeItem {
+  public readonly kind = 'logEntry' as const;
+
+  constructor(
+    public readonly environment: IdeEnvironment,
+    public readonly entry: EnvironmentLogEntry
+  ) {
+    super(entry.name, vscode.TreeItemCollapsibleState.None);
+    this.contextValue = 'environmentLogFile';
+    this.description = entry.type === 'symlink'
+      ? 'symlink'
+      : `${entry.size.toLocaleString()} bytes`;
+    this.iconPath = new vscode.ThemeIcon(
+      entry.type === 'symlink' ? 'file-symlink-file' : 'file-text'
+    );
+    this.tooltip = entry.path;
+    if (entry.type === 'file') {
+      this.command = {
+        command: 'hosteday.openEnvironmentLog',
+        title: 'Open Log File',
+        arguments: [environment, entry],
+      };
+    }
   }
 }
 
@@ -319,6 +394,12 @@ export class WorkspaceTreeProvider
         return [];
       case 'schemaSection':
         return this.getSchemaSectionChildren(element.environment);
+      case 'developerSection':
+        return [new LogsTreeItem(element.environment)];
+      case 'logs':
+        return this.getLogsChildren(element.environment, element.path);
+      case 'logDirectory':
+        return this.getLogsChildren(element.environment, element.entry.path);
       case 'customRoutesSection':
         return element.routes.map((route) => new RouteTreeItem(element.environment, route));
       case 'table':
@@ -408,6 +489,7 @@ export class WorkspaceTreeProvider
     const items: HostedayTreeItem[] = [
       new GenerateModelsTreeItem(environment),
       new SchemaSectionTreeItem(environment),
+      new DeveloperSectionTreeItem(environment),
     ];
     try {
       const details = await this.loadEnvironmentDetails(environment.id);
@@ -424,6 +506,32 @@ export class WorkspaceTreeProvider
       extensionErrorReporter.log(error, 'load environment routes');
     }
     return items;
+  }
+
+  private async getLogsChildren(
+    environment: IdeEnvironment,
+    path: string
+  ): Promise<HostedayTreeItem[]> {
+    try {
+      const listing = await this.apiClient.listEnvironmentLogs(environment.id, path);
+      if (listing.entries.length === 0) {
+        return [new InfoTreeItem('No log files found.', 'info')];
+      }
+
+      return listing.entries.map((entry) =>
+        entry.type === 'directory'
+          ? new LogDirectoryTreeItem(environment, entry)
+          : new LogEntryTreeItem(environment, entry)
+      );
+    } catch (error) {
+      extensionErrorReporter.log(error, 'load environment logs');
+      return [
+        new InfoTreeItem(
+          extensionErrorReporter.getUserMessage(error, 'load environment logs'),
+          'error'
+        ),
+      ];
+    }
   }
 
   private async getSchemaSectionChildren(

@@ -1,7 +1,7 @@
 import { t as tr } from './localization/i18n';
 import * as vscode from 'vscode';
 import { SubscriptionsPanel } from './subscriptions/subscriptionsPanel';
-import { HostedayApiClient } from './api/hostedayApiClient';
+import { EnvironmentLogEntry, HostedayApiClient } from './api/hostedayApiClient';
 import { SessionManager } from './auth/sessionManager';
 import { CodeGenerator } from './generators/codeGenerator';
 import { GithubStarterGenerator } from './generators/githubStarterGenerator';
@@ -17,6 +17,7 @@ import {
 import { SchemaCompletionProvider } from './providers/schemaCompletionProvider';
 import {
   EnvironmentTreeItem,
+  LogEntryTreeItem,
   RouteTreeItem,
   TableTreeItem,
   WorkspaceTreeProvider,
@@ -83,6 +84,311 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(treeProvider.onDidChangeGuidance((message) => {
     treeViewDisposable.message = message;
   }));
+
+  // Remote log documents are provided through a virtual, read-only URI scheme.
+  // Firing this emitter asks VS Code to reload the existing virtual document.
+  const logDocumentChangedEmitter = new vscode.EventEmitter<vscode.Uri>();
+  const logFilters = new Map<string, { level: string; search: string }>();
+
+  const filterLogContent = (
+    content: string,
+    filter: { level: string; search: string }
+  ): string => {
+    if (filter.level === 'ALL' && !filter.search) return content;
+
+    const lines = content.split(/\r?\n/);
+    const entries: string[][] = [];
+    let currentEntry: string[] = [];
+
+    // Laravel log entries begin with a timestamp. Keep continuation lines
+    // (including stack traces) together with their parent entry.
+    const entryStartPattern = /^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\]/;
+
+    for (const line of lines) {
+      if (entryStartPattern.test(line) && currentEntry.length > 0) {
+        entries.push(currentEntry);
+        currentEntry = [];
+      }
+      currentEntry.push(line);
+    }
+
+    if (currentEntry.length > 0) entries.push(currentEntry);
+
+    const levelPattern = /\b[\w.-]+\.(EMERGENCY|ALERT|CRITICAL|ERROR|WARNING|WARN|NOTICE|INFO|DEBUG):/i;
+    const search = filter.search.toLocaleLowerCase();
+
+    return entries
+      .filter((entry) => {
+        const text = entry.join('\n');
+
+        if (filter.level !== 'ALL') {
+          const match = text.match(levelPattern);
+          if (!match || match[1].toUpperCase() !== filter.level) return false;
+        }
+
+        return !search || text.toLocaleLowerCase().includes(search);
+      })
+      .map((entry) => entry.join('\n'))
+      .join('\n');
+  };
+
+  const logDocumentProvider: vscode.TextDocumentContentProvider = {
+    onDidChange: logDocumentChangedEmitter.event,
+    provideTextDocumentContent: async (uri) => {
+      let target: { environmentId: string; path: string };
+      try {
+        target = JSON.parse(uri.query) as { environmentId: string; path: string };
+      } catch {
+        throw new Error('Invalid HosteDay log document URI.');
+      }
+      if (!target.environmentId || !target.path) {
+        throw new Error('Missing environment or log file path.');
+      }
+      const file = await apiClient.readEnvironmentLog(target.environmentId, target.path);
+      const filter = logFilters.get(uri.toString());
+      return filter ? filterLogContent(file.content, filter) : file.content;
+    },
+  };
+  const logDocumentProviderDisposable = vscode.workspace.registerTextDocumentContentProvider(
+    'hosteday-log',
+    logDocumentProvider
+  );
+
+  // Highlight Laravel and common log severity levels in remote log documents.
+  const logSeverityDecorations = {
+    error: vscode.window.createTextEditorDecorationType({
+      color: new vscode.ThemeColor('errorForeground'),
+      fontWeight: 'bold',
+      backgroundColor: new vscode.ThemeColor('inputValidation.errorBackground'),
+    }),
+    warning: vscode.window.createTextEditorDecorationType({
+      color: new vscode.ThemeColor('editorWarning.foreground'),
+      fontWeight: 'bold',
+      backgroundColor: new vscode.ThemeColor('inputValidation.warningBackground'),
+    }),
+    info: vscode.window.createTextEditorDecorationType({
+      color: new vscode.ThemeColor('editorInfo.foreground'),
+      fontWeight: 'bold',
+    }),
+    debug: vscode.window.createTextEditorDecorationType({
+      color: new vscode.ThemeColor('descriptionForeground'),
+    }),
+    notice: vscode.window.createTextEditorDecorationType({
+      color: new vscode.ThemeColor('charts.purple'),
+    }),
+  };
+
+  const applyLogSeverityDecorations = (editor: vscode.TextEditor | undefined): void => {
+    if (!editor || editor.document.uri.scheme !== 'hosteday-log') return;
+
+    const ranges: Record<keyof typeof logSeverityDecorations, vscode.Range[]> = {
+      error: [], warning: [], info: [], debug: [], notice: [],
+    };
+    // Match only the severity token in Laravel's "<channel>.<LEVEL>:" prefix.
+    // This avoids highlighting words such as "Error" inside the log message.
+    const severityPattern = /\b[\w.-]+\.(EMERGENCY|ALERT|CRITICAL|ERROR|WARNING|WARN|NOTICE|INFO|DEBUG):/gi;
+
+    for (let lineNumber = 0; lineNumber < editor.document.lineCount; lineNumber += 1) {
+      const line = editor.document.lineAt(lineNumber);
+      severityPattern.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = severityPattern.exec(line.text)) !== null) {
+        const level = match[1].toUpperCase();
+        const key: keyof typeof logSeverityDecorations =
+          ['EMERGENCY', 'ALERT', 'CRITICAL', 'ERROR'].includes(level) ? 'error'
+            : ['WARNING', 'WARN'].includes(level) ? 'warning'
+              : level === 'INFO' ? 'info'
+                : level === 'DEBUG' ? 'debug' : 'notice';
+        const levelStart = match.index + match[0].length - match[1].length - 1;
+        ranges[key].push(new vscode.Range(
+          lineNumber,
+          levelStart,
+          lineNumber,
+          levelStart + match[1].length
+        ));
+      }
+    }
+
+    for (const key of Object.keys(logSeverityDecorations) as Array<keyof typeof logSeverityDecorations>) {
+      editor.setDecorations(logSeverityDecorations[key], ranges[key]);
+    }
+  };
+
+  const refreshLogSeverityDecorations = (): void => {
+    for (const editor of vscode.window.visibleTextEditors) {
+      applyLogSeverityDecorations(editor);
+    }
+  };
+  const logEditorListener = vscode.window.onDidChangeActiveTextEditor(applyLogSeverityDecorations);
+  const logDocumentListener = vscode.workspace.onDidChangeTextDocument((event) => {
+    if (event.document.uri.scheme === 'hosteday-log') refreshLogSeverityDecorations();
+  });
+  context.subscriptions.push(
+    ...Object.values(logSeverityDecorations),
+    logEditorListener,
+    logDocumentListener
+  );
+
+  const openEnvironmentLogCmd = vscode.commands.registerCommand(
+    'hosteday.openEnvironmentLog',
+    async (environment: IdeEnvironment, entry: EnvironmentLogEntry) => {
+      if (!environment?.id || !entry?.path || entry.type !== 'file') return;
+      try {
+        const uri = vscode.Uri.from({
+          scheme: 'hosteday-log',
+          path: `/${encodeURIComponent(environment.id)}/${encodeURIComponent(entry.path)}`,
+          query: JSON.stringify({ environmentId: environment.id, path: entry.path }),
+        });
+        const document = await vscode.workspace.openTextDocument(uri);
+        const editor = await vscode.window.showTextDocument(document, { preview: true, preserveFocus: false });
+        applyLogSeverityDecorations(editor);
+      } catch (error) {
+        await extensionErrorReporter.report(error, 'open environment log');
+      }
+    }
+  );
+  const refreshEnvironmentLogCmd = vscode.commands.registerCommand(
+    'hosteday.refreshEnvironmentLog',
+    async () => {
+      const editor = vscode.window.activeTextEditor;
+
+      if (!editor || editor.document.uri.scheme !== 'hosteday-log') {
+        return;
+      }
+
+      try {
+        const target = JSON.parse(editor.document.uri.query) as {
+          environmentId: string;
+          path: string;
+        };
+
+        if (!target.environmentId || !target.path) {
+          throw new Error('Invalid log file information.');
+        }
+
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: 'Refreshing HosteDay log...',
+            cancellable: false,
+          },
+          async () => {
+            // VS Code calls provideTextDocumentContent again for this same URI.
+            // This keeps the current tab instead of creating an Untitled document.
+            logDocumentChangedEmitter.fire(editor.document.uri);
+          }
+        );
+      } catch (error) {
+        await extensionErrorReporter.report(error, 'refresh environment log');
+      }
+    }
+  );
+  const filterEnvironmentLogCmd = vscode.commands.registerCommand(
+    'hosteday.filterEnvironmentLog',
+    async () => {
+      const editor = vscode.window.activeTextEditor;
+
+      if (!editor || editor.document.uri.scheme !== 'hosteday-log') {
+        return;
+      }
+
+      const uri = editor.document.uri;
+      const currentFilter = logFilters.get(uri.toString());
+
+      const levels: Array<vscode.QuickPickItem & { value: string }> = [
+        { label: 'All levels', value: 'ALL', description: 'Show every log entry' },
+        { label: '$(error) Emergency', value: 'EMERGENCY' },
+        { label: '$(error) Alert', value: 'ALERT' },
+        { label: '$(error) Critical', value: 'CRITICAL' },
+        { label: '$(error) Error', value: 'ERROR' },
+        { label: '$(warning) Warning', value: 'WARNING' },
+        { label: '$(info) Notice', value: 'NOTICE' },
+        { label: '$(info) Info', value: 'INFO' },
+        { label: '$(debug) Debug', value: 'DEBUG' },
+      ];
+
+      const selectedLevel = await vscode.window.showQuickPick(levels, {
+        title: 'Filter HosteDay Log — Level',
+        placeHolder: 'Select a log level',
+        matchOnDescription: true,
+      });
+
+      if (!selectedLevel) return;
+
+      const search = await vscode.window.showInputBox({
+        title: 'Filter HosteDay Log — Search',
+        prompt: 'Optionally enter text to search within matching log entries.',
+        placeHolder: 'Search log messages (leave empty for no text filter)',
+        value: currentFilter?.search ?? '',
+        ignoreFocusOut: true,
+      });
+
+      if (search === undefined) return;
+
+      const filter = {
+        level: selectedLevel.value,
+        search: search.trim(),
+      };
+
+      if (filter.level === 'ALL' && !filter.search) {
+        logFilters.delete(uri.toString());
+      } else {
+        logFilters.set(uri.toString(), filter);
+      }
+
+      logDocumentChangedEmitter.fire(uri);
+    }
+  );
+
+  const deleteEnvironmentLogCmd = vscode.commands.registerCommand(
+    'hosteday.deleteEnvironmentLog',
+    async (item: LogEntryTreeItem) => {
+      const environment = item?.environment;
+      const entry = item?.entry;
+      if (!environment?.id || !entry?.path || entry.type !== 'file') return;
+
+      const confirmation = await vscode.window.showWarningMessage(
+        `Permanently delete "${entry.name}" from ${environment.name}?`,
+        { modal: true, detail: 'This deletes the log file from the remote environment and cannot be undone.' },
+        'Delete'
+      );
+      if (confirmation !== 'Delete') return;
+
+      try {
+        await apiClient.deleteEnvironmentLog(environment.id, entry.path);
+
+        const tabsToClose = vscode.window.tabGroups.all
+          .flatMap((group) => group.tabs)
+          .filter((tab) => {
+            const input = tab.input;
+            if (!(input instanceof vscode.TabInputText)) return false;
+            if (input.uri.scheme !== 'hosteday-log') return false;
+            try {
+              const target = JSON.parse(input.uri.query) as { environmentId?: string; path?: string };
+              return target.environmentId === environment.id && target.path === entry.path;
+            } catch {
+              return false;
+            }
+          });
+        if (tabsToClose.length > 0) {
+          await vscode.window.tabGroups.close(tabsToClose);
+        }
+
+        treeProvider.refresh();
+        void vscode.window.showInformationMessage(`Deleted log file: ${entry.name}`);
+      } catch (error) {
+        await extensionErrorReporter.report(error, 'delete environment log');
+      }
+    }
+  );
+  context.subscriptions.push(
+    logDocumentProviderDisposable,
+    logDocumentChangedEmitter,
+    openEnvironmentLogCmd,
+    deleteEnvironmentLogCmd,
+    refreshEnvironmentLogCmd,
+    filterEnvironmentLogCmd
+  );
 
   // Refresh tree, schema cache, and context keys when session, workspace, or active file changes
   const sessionListener = sessionManager.onDidChangeSession(() => {

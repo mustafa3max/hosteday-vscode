@@ -39,6 +39,32 @@ interface RequestOptions {
  * Unified HTTP client for the Hosteday Control Plane IDE API (`dash.hosteday.com`).
  * Uses Node.js 18+ built-in `fetch` with zero external HTTP dependencies.
  */
+export interface EnvironmentLogEntry {
+  name: string;
+  path: string;
+  type: 'directory' | 'file' | 'symlink';
+  size: number;
+  modified_at: number;
+}
+
+export interface EnvironmentLogsListing {
+  path: string;
+  entries: EnvironmentLogEntry[];
+}
+
+export interface EnvironmentLogFile {
+  path: string;
+  content: string;
+  size: number;
+  modified_at: number;
+}
+
+export interface EnvironmentLogDownload {
+  content: Uint8Array;
+  fileName: string;
+  contentType: string;
+}
+
 export class HostedayApiClient {
   private static readonly USER_AGENT = 'hosteday_vscode/1.0.0';
 
@@ -262,6 +288,172 @@ export class HostedayApiClient {
       { method: 'GET', signal }
     );
     return this.unwrapArray<IdeDynamicRoute>(payload, ['routes', 'tenant_routes', 'data']);
+  }
+
+  /**
+   * `GET /api/ide/environments/{environment_id}/logs?path=...`
+   * Lists files and directories in the environment logs directory.
+   */
+  public async listEnvironmentLogs(
+    environmentId: string,
+    path = '',
+    signal?: AbortSignal
+  ): Promise<EnvironmentLogsListing> {
+    const encodedId = encodeURIComponent(environmentId);
+    const query = new URLSearchParams();
+    if (path) query.set('path', path);
+    const suffix = query.size > 0 ? `?${query.toString()}` : '';
+    const payload = await this.request<unknown>(
+      `/api/ide/environments/${encodedId}/logs${suffix}`,
+      { method: 'GET', signal }
+    );
+    const root = payload && typeof payload === 'object'
+      ? payload as Record<string, unknown>
+      : {};
+    const data = root.data && typeof root.data === 'object'
+      ? root.data as Record<string, unknown>
+      : root;
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    return {
+      path: typeof data.path === 'string' ? data.path : path,
+      entries: entries.filter((entry): entry is EnvironmentLogEntry =>
+        Boolean(entry && typeof entry === 'object' &&
+          typeof (entry as Record<string, unknown>).name === 'string' &&
+          typeof (entry as Record<string, unknown>).path === 'string' &&
+          ['directory', 'file', 'symlink'].includes(String((entry as Record<string, unknown>).type))
+        )
+      ),
+    };
+  }
+
+  /**
+   * `GET /api/ide/environments/{environment_id}/logs/file?path=...`
+   * Reads a text log file.
+   */
+  public async readEnvironmentLog(
+    environmentId: string,
+    path: string,
+    signal?: AbortSignal
+  ): Promise<EnvironmentLogFile> {
+    const encodedId = encodeURIComponent(environmentId);
+    const query = new URLSearchParams({ path });
+    const payload = await this.request<unknown>(
+      `/api/ide/environments/${encodedId}/logs/file?${query.toString()}`,
+      { method: 'GET', signal }
+    );
+    const root = payload && typeof payload === 'object'
+      ? payload as Record<string, unknown>
+      : {};
+    const candidate = root.file && typeof root.file === 'object'
+      ? root.file as Record<string, unknown>
+      : root.data && typeof root.data === 'object'
+        ? root.data as Record<string, unknown>
+        : root;
+    if (typeof candidate.path !== 'string' || typeof candidate.content !== 'string') {
+      throw new HostedayApiError(tr("Invalid logs file response."), 500, payload);
+    }
+    return {
+      path: candidate.path,
+      content: candidate.content,
+      size: typeof candidate.size === 'number' ? candidate.size : 0,
+      modified_at: typeof candidate.modified_at === 'number' ? candidate.modified_at : 0,
+    };
+  }
+
+  /**
+   * `GET /api/ide/environments/{environment_id}/logs/download?path=...`
+   * Downloads a log file without attempting to parse its response as JSON.
+   */
+  public async downloadEnvironmentLog(
+    environmentId: string,
+    path: string,
+    signal?: AbortSignal
+  ): Promise<EnvironmentLogDownload> {
+    const encodedId = encodeURIComponent(environmentId);
+    const query = new URLSearchParams({ path });
+    const endpoint = `/api/ide/environments/${encodedId}/logs/download?${query.toString()}`;
+    const token = await this.sessionManager.getToken();
+    if (!token) {
+      throw new HostedayApiError(
+        tr("You are not signed in to Hosteday Cloud. Run \"Hosteday: Sign In\" first."),
+        401
+      );
+    }
+
+    const baseUrl = this.sessionManager.getDashboardUrl();
+    const targetUrl = this.resolveLockedControlPlaneUrl(baseUrl, endpoint);
+    let response: Response;
+    try {
+      response = await fetch(targetUrl.toString(), {
+        method: 'GET',
+        redirect: 'error',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'text/plain, application/octet-stream, */*',
+          'User-Agent': HostedayApiClient.USER_AGENT,
+        },
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new HostedayApiError(
+        tr("Network error while contacting {0}: {1}", baseUrl, detail), 0, err
+      );
+    }
+
+    if (!response.ok) {
+      const rawText = await response.text();
+      const parsed = this.tryParseJson(rawText);
+      const error = this.buildHttpError(response, parsed, rawText);
+      if (response.status === 401) await this.sessionManager.clearSession();
+      throw error;
+    }
+
+    const disposition = response.headers.get('content-disposition') ?? '';
+    const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+    const plainName = disposition.match(/filename="?([^";]+)"?/i)?.[1];
+    let fileName = encodedName ? decodeURIComponent(encodedName) : (plainName ?? path.split('/').pop() ?? 'log.txt');
+    fileName = fileName.replace(/[\\/\0-\x1f\x7f]/g, '') || 'log.txt';
+
+    return {
+      content: new Uint8Array(await response.arrayBuffer()),
+      fileName,
+      contentType: response.headers.get('content-type') ?? 'application/octet-stream',
+    };
+  }
+
+  /**
+   * `DELETE /api/ide/environments/{environment_id}/logs/file`
+   * Deletes a regular log file from the environment logs directory.
+   */
+  public async deleteEnvironmentLog(
+    environmentId: string,
+    path: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const encodedId = encodeURIComponent(environmentId);
+    const payload = await this.request<unknown>(
+      `/api/ide/environments/${encodedId}/logs/file`,
+      {
+        method: 'DELETE',
+        body: { path },
+        signal,
+      }
+    );
+
+    const root = payload && typeof payload === 'object'
+      ? payload as Record<string, unknown>
+      : {};
+    if (root.success !== true) {
+      throw new HostedayApiError(
+        typeof root.message === 'string'
+          ? root.message
+          : tr("Unable to delete the log file."),
+        500,
+        payload
+      );
+    }
   }
 
   public async listSubscriptionPlans(signal?: AbortSignal): Promise<SubscriptionPlan[]> {

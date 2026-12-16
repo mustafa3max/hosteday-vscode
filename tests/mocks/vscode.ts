@@ -240,6 +240,7 @@ export const workspace = {
     return { dispose: () => textDocumentContentProviders.delete(scheme) };
   },
   onDidCloseTextDocument: () => ({ dispose: () => undefined }),
+  onDidChangeTextDocument: () => ({ dispose: () => undefined }),
   applyEdit: async (edit: WorkspaceEdit): Promise<boolean> => {
     const contents = new Map<string, string>();
     for (const operation of edit.operations) {
@@ -270,7 +271,20 @@ export const workspace = {
   onDidChangeWorkspaceFolders: () => ({ dispose: () => undefined }),
 };
 
+export class TextEditorDecorationType {
+  public disposed = false;
+
+  constructor(public readonly options: unknown) {}
+
+  public dispose(): void {
+    this.disposed = true;
+  }
+}
+
 export const window = {
+  createTextEditorDecorationType: (options: unknown) =>
+  new TextEditorDecorationType(options),
+
   activeTextEditor: undefined as unknown,
   createOutputChannel: (): OutputChannel => {
     const channel = new OutputChannel();

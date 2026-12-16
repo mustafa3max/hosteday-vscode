@@ -2,7 +2,7 @@
   "name": "hosteday-vscode",
   "displayName": "Hosteday",
   "description": "Official VS Code extension for Hosteday Cloud — inspect environments, generate API models offline, auto-configure Flutter/Kotlin/Python/Web workspaces, test live APIs, get schema IntelliSense, and scaffold starter projects.",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "publisher": "hosteday",
   "icon": "resources/hosteday-logo.png",
   "license": "MIT",
@@ -51,7 +51,7 @@
         {
           "id": "hosteday",
           "title": "Hosteday",
-          "icon": "resources/hosteday-icon.svg"
+          "icon": "resources/icons/hosteday.svg"
         }
       ]
     },
@@ -201,6 +201,24 @@
         "title": "Subscriptions",
         "category": "Hosteday",
         "icon": "$(credit-card)"
+      },
+      {
+        "command": "hosteday.deleteEnvironmentLog",
+        "category": "Hosteday",
+        "title": "Delete Log File",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "hosteday.refreshEnvironmentLog",
+        "category": "Hosteday",
+        "title": "Refresh Remote Log",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "hosteday.filterEnvironmentLog",
+        "category": "Hosteday",
+        "title": "Filter Remote Log",
+        "icon": "$(filter)"
       }
     ],
     "submenus": [
@@ -380,6 +398,11 @@
           "command": "hosteday.fetchFirebaseConfigs",
           "when": "(view == hostedayProjectsView && viewItem == environment && hosteday.isSignedIn && hosteday.hasWorkspace && hosteday.hasSelectedProjectType && hosteday.projectType != 'python')",
           "group": "1_actions@6"
+        },
+        {
+          "command": "hosteday.deleteEnvironmentLog",
+          "when": "view == hostedayProjectsView && viewItem == environmentLogFile",
+          "group": "inline@1"
         }
       ],
       "commandPalette": [
@@ -443,6 +466,18 @@
         },
         {
           "command": "hosteday.subscriptions"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "hosteday.refreshEnvironmentLog",
+          "when": "resourceScheme == hosteday-log",
+          "group": "navigation@1"
+        },
+        {
+          "command": "hosteday.filterEnvironmentLog",
+          "when": "resourceScheme == hosteday-log",
+          "group": "navigation@2"
         }
       ]
     },
