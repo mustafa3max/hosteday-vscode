@@ -2,6 +2,11 @@
 
 All notable changes to **Hosteday for VS Code** (`hosteday-vscode`) are documented in this file.
 
+## [1.1.3] - 2026-12-16
+
+- Add automated Visual Studio Marketplace publishing through GitHub Actions.
+- Enable secure publishing authentication using Trusted Publishing and OpenID Connect (OIDC).
+
 ## [1.1.2] - 2026-12-16
 
 - Add a dedicated Developer section to each environment in the workspace explorer.
